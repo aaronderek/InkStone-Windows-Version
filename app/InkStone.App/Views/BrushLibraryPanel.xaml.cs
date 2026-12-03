@@ -318,6 +318,7 @@ public sealed partial class BrushLibraryPanel : UserControl
             if (row.Depth == 0)
             {
                 if (!_viewModel.ExpandedBrushGroups.Add(row.Group)) _viewModel.ExpandedBrushGroups.Remove(row.Group);
+                _viewModel.ScheduleWorkspaceSave();
             }
             else if (!_expandedFolders.Add(row.Path)) _expandedFolders.Remove(row.Path);
             RebuildList();

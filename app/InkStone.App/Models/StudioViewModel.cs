@@ -1855,6 +1855,19 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             EyedropperSampleSource = normalized.EyedropperSampleSource;
             OnPropertyChanged(nameof(EyedropperSampleSource));
 
+            // Restore the collapsed/expanded state of the brush-library groups. The set is
+            // get-only, so rebuild it in place. Unknown/duplicate entries are ignored; an empty
+            // list keeps the "all four groups expanded" default.
+            var restoredGroups = state.ExpandedBrushGroups
+                .Where(g => Enum.IsDefined((InkBrushPresetGroup)g))
+                .Select(g => (InkBrushPresetGroup)g)
+                .ToHashSet();
+            if (restoredGroups.Count > 0)
+            {
+                ExpandedBrushGroups.Clear();
+                foreach (var group in restoredGroups) ExpandedBrushGroups.Add(group);
+            }
+
             IsInspectorVisible = state.SidebarVisible;
             InspectorWidth = Math.Clamp(state.SidebarWidth, 252, 420);
             LowerInspectorTabIndex = state.ShowsLibrary ? 1 : 0;
