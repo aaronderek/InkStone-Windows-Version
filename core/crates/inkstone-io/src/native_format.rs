@@ -21,6 +21,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use lzfse_rust::{LzfseEncoder, LzfseRingDecoder};
@@ -335,6 +336,42 @@ fn read_reusable_payloads(path: &Path) -> HashMap<[u8; 32], Vec<u8>> {
     payloads
 }
 
+/// Encoder threads used per save. LZFSE and SHA-256 dominate `write_inkstone`
+/// wall time and are embarrassingly parallel across independent 256x256 tiles.
+fn encode_workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 32)
+}
+
+/// Pending records that trigger a parallel drain.
+const PUMP_BATCH_TILES: usize = 16;
+
+/// A tile the writer has committed to store as a full payload definition.
+struct PlannedTile {
+    plane: u32,
+    key: TileKey,
+    digest: [u8; 32],
+    pixels: Arc<[u8; TILE_BYTES]>,
+}
+
+/// A record waiting for the file, in submission order.
+enum PendingRecord {
+    /// Header-only record (back-reference or solid colour) that needs no compression.
+    Inline(Vec<u8>),
+    /// Full-tile definition still to be compressed.
+    Tile(PlannedTile),
+}
+
+/// LZFSE-encodes one tile, falling back to raw bytes when compression does not help.
+fn compress_tile(encoder: &mut LzfseEncoder, packed: &mut Vec<u8>, raw: &[u8]) -> Vec<u8> {
+    packed.clear();
+    let ok = encoder.encode_bytes(raw, packed).is_ok();
+    if ok && !packed.is_empty() && packed.len() < TILE_BYTES {
+        std::mem::take(packed)
+    } else {
+        raw.to_vec()
+    }
+}
+
 struct TileEncoder {
     reusable: HashMap<[u8; 32], Vec<u8>>,
     /// Pointer identity cache for shared `Arc<[u8; TILE_BYTES]>` tiles. `None` = transparent (omitted).
@@ -342,11 +379,14 @@ struct TileEncoder {
     colors: HashMap<u32, u32>,
     hashes: HashMap<[u8; 32], Vec<(u32, Arc<[u8; TILE_BYTES]>)>>,
     definitions: u32,
-    lzfse: LzfseEncoder,
+    /// Decoder used to verify a payload read back from the previous save before reuse.
     lzfse_dec: LzfseRingDecoder,
-    packed: Vec<u8>,
     decoded: Vec<u8>,
-    scratch_solid: Vec<u8>,
+    /// Serialized tile records, appended in submission order.
+    body: Vec<u8>,
+    /// Records decided but not yet written (compression pending).
+    pending: Vec<PendingRecord>,
+    workers: usize,
 }
 
 impl TileEncoder {
@@ -357,11 +397,11 @@ impl TileEncoder {
             colors: HashMap::new(),
             hashes: HashMap::new(),
             definitions: 0,
-            lzfse: LzfseEncoder::default(),
             lzfse_dec: LzfseRingDecoder::default(),
-            packed: Vec::with_capacity(TILE_BYTES),
             decoded: Vec::with_capacity(TILE_BYTES + 1),
-            scratch_solid: Vec::new(),
+            body: Vec::new(),
+            pending: Vec::new(),
+            workers: encode_workers(),
         }
     }
 
@@ -374,28 +414,29 @@ impl TileEncoder {
         Ok(id)
     }
 
-    fn encode_tile<W: Write>(
+    fn encode_tile(
         &mut self,
         payload: &TilePayload,
         plane: u32,
         key: TileKey,
-        out: &mut W,
     ) -> IoResult<bool> {
         match payload {
             TilePayload::Solid(rgba) => {
                 if *rgba == 0 {
                     return Ok(false);
                 }
-                out.write_all(&plane.to_le_bytes())?;
-                out.write_all(&key.x.to_le_bytes())?;
-                out.write_all(&key.y.to_le_bytes())?;
                 if let Some(&existing) = self.colors.get(rgba) {
-                    out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
+                    self.push_ref(plane, key, REFERENCE_BIT | existing);
                 } else {
                     let id = self.alloc_id()?;
                     self.colors.insert(*rgba, id);
-                    out.write_all(&0u32.to_le_bytes())?;
-                    out.write_all(&rgba.to_le_bytes())?;
+                    let mut record = Vec::with_capacity(20);
+                    record.extend_from_slice(&plane.to_le_bytes());
+                    record.extend_from_slice(&key.x.to_le_bytes());
+                    record.extend_from_slice(&key.y.to_le_bytes());
+                    record.extend_from_slice(&0u32.to_le_bytes());
+                    record.extend_from_slice(&rgba.to_le_bytes());
+                    self.pending.push(PendingRecord::Inline(record));
                 }
                 Ok(true)
             }
@@ -405,10 +446,7 @@ impl TileEncoder {
                     return match cached {
                         None => Ok(false),
                         Some(existing) => {
-                            out.write_all(&plane.to_le_bytes())?;
-                            out.write_all(&key.x.to_le_bytes())?;
-                            out.write_all(&key.y.to_le_bytes())?;
-                            out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
+                            self.push_ref(plane, key, REFERENCE_BIT | existing);
                             Ok(true)
                         }
                     };
@@ -420,18 +458,20 @@ impl TileEncoder {
                         self.objects.insert(ptr, None);
                         return Ok(false);
                     }
-                    out.write_all(&plane.to_le_bytes())?;
-                    out.write_all(&key.x.to_le_bytes())?;
-                    out.write_all(&key.y.to_le_bytes())?;
                     if let Some(&existing) = self.colors.get(&uniform) {
                         self.objects.insert(ptr, Some(existing));
-                        out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
+                        self.push_ref(plane, key, REFERENCE_BIT | existing);
                     } else {
                         let id = self.alloc_id()?;
                         self.colors.insert(uniform, id);
                         self.objects.insert(ptr, Some(id));
-                        out.write_all(&0u32.to_le_bytes())?;
-                        out.write_all(&uniform.to_le_bytes())?;
+                        let mut record = Vec::with_capacity(20);
+                        record.extend_from_slice(&plane.to_le_bytes());
+                        record.extend_from_slice(&key.x.to_le_bytes());
+                        record.extend_from_slice(&key.y.to_le_bytes());
+                        record.extend_from_slice(&0u32.to_le_bytes());
+                        record.extend_from_slice(&uniform.to_le_bytes());
+                        self.pending.push(PendingRecord::Inline(record));
                     }
                     return Ok(true);
                 }
@@ -440,11 +480,9 @@ impl TileEncoder {
                 if let Some(candidates) = self.hashes.get(&digest) {
                     for (existing_id, other_arc) in candidates {
                         if other_arc.as_ref() == raw {
-                            self.objects.insert(ptr, Some(*existing_id));
-                            out.write_all(&plane.to_le_bytes())?;
-                            out.write_all(&key.x.to_le_bytes())?;
-                            out.write_all(&key.y.to_le_bytes())?;
-                            out.write_all(&(REFERENCE_BIT | *existing_id).to_le_bytes())?;
+                            let existing_id = *existing_id;
+                            self.objects.insert(ptr, Some(existing_id));
+                            self.push_ref(plane, key, REFERENCE_BIT | existing_id);
                             return Ok(true);
                         }
                     }
@@ -457,42 +495,131 @@ impl TileEncoder {
                     .or_default()
                     .push((id, Arc::clone(arc)));
 
-                out.write_all(&plane.to_le_bytes())?;
-                out.write_all(&key.x.to_le_bytes())?;
-                out.write_all(&key.y.to_le_bytes())?;
-
-                // Check reusable payload from existing file first.
-                let mut reused = false;
-                if let Some(existing_encoded) = self.reusable.get(&digest) {
-                    if unpack_lzfse_tile(existing_encoded, &mut self.decoded, &mut self.lzfse_dec)
+                // Reuse the payload already on disk for this exact content when it still
+                // verifies; otherwise queue the tile for the encoder pool.
+                match self.reusable.get(&digest) {
+                    Some(existing_encoded)
+                        if unpack_lzfse_tile(
+                            existing_encoded,
+                            &mut self.decoded,
+                            &mut self.lzfse_dec,
+                        )
                         .is_ok()
-                        && self.decoded.as_slice() == raw
+                            && self.decoded.as_slice() == raw =>
                     {
-                        out.write_all(&(existing_encoded.len() as u32).to_le_bytes())?;
-                        out.write_all(&digest)?;
-                        out.write_all(existing_encoded)?;
-                        reused = true;
+                        let payload = existing_encoded.clone();
+                        self.push_record(plane, key, &digest, &payload);
                     }
+                    _ => self.pending.push(PendingRecord::Tile(PlannedTile {
+                        plane,
+                        key,
+                        digest,
+                        pixels: Arc::clone(arc),
+                    })),
                 }
-
-                if !reused {
-                    self.packed.clear();
-                    let encode_ok = self.lzfse.encode_bytes(raw, &mut self.packed).is_ok();
-                    let payload_slice: &[u8] =
-                        if encode_ok && !self.packed.is_empty() && self.packed.len() < TILE_BYTES {
-                            &self.packed
-                        } else {
-                            raw
-                        };
-                    out.write_all(&(payload_slice.len() as u32).to_le_bytes())?;
-                    out.write_all(&digest)?;
-                    out.write_all(payload_slice)?;
+                if self.pending.len() >= PUMP_BATCH_TILES {
+                    self.flush_pending()?;
                 }
-
-                let _ = &self.scratch_solid;
                 Ok(true)
             }
         }
+    }
+
+    #[inline]
+    fn push_ref(&mut self, plane: u32, key: TileKey, code: u32) {
+        let mut record = Vec::with_capacity(16);
+        record.extend_from_slice(&plane.to_le_bytes());
+        record.extend_from_slice(&key.x.to_le_bytes());
+        record.extend_from_slice(&key.y.to_le_bytes());
+        record.extend_from_slice(&code.to_le_bytes());
+        self.pending.push(PendingRecord::Inline(record));
+    }
+
+    /// Encodes every pending tile and appends the finished records to `body`.
+    ///
+    /// `pending` is kept in submission order, so the emitted byte stream — and therefore
+    /// the definition/reference numbering — is identical to the serial writer.
+    fn flush_pending(&mut self) -> IoResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut tiles: Vec<&PlannedTile> = Vec::new();
+        for item in &pending {
+            if let PendingRecord::Tile(tile) = item {
+                tiles.push(tile);
+            }
+        }
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(tiles.len());
+        if tiles.is_empty() {
+            // nothing to compress
+        } else if self.workers <= 1 || tiles.len() < 2 {
+            let mut encoder = LzfseEncoder::default();
+            let mut packed = Vec::with_capacity(TILE_BYTES);
+            for tile in &tiles {
+                payloads.push(compress_tile(&mut encoder, &mut packed, tile.pixels.as_ref()));
+            }
+        } else {
+            let workers = self.workers.min(tiles.len());
+            let chunk = tiles.len().div_ceil(workers);
+            let next = AtomicUsize::new(0);
+            let collected = std::sync::Mutex::new(Vec::with_capacity(tiles.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut encoder = LzfseEncoder::default();
+                        let mut packed = Vec::with_capacity(TILE_BYTES);
+                        loop {
+                            let start = next.fetch_add(chunk, Ordering::Relaxed);
+                            if start >= tiles.len() {
+                                break;
+                            }
+                            let stop = (start + chunk).min(tiles.len());
+                            let mut local = Vec::with_capacity(stop - start);
+                            for (offset, tile) in tiles[start..stop].iter().enumerate() {
+                                local.push((
+                                    start + offset,
+                                    compress_tile(&mut encoder, &mut packed, tile.pixels.as_ref()),
+                                ));
+                            }
+                            collected.lock().unwrap().extend(local);
+                        }
+                    });
+                }
+            });
+            let mut done = collected.into_inner().unwrap();
+            done.sort_by_key(|(index, _)| *index);
+            payloads = done.into_iter().map(|(_, payload)| payload).collect();
+        }
+
+        let mut next_payload = payloads.into_iter();
+        for item in pending {
+            match item {
+                PendingRecord::Inline(bytes) => self.body.extend_from_slice(&bytes),
+                PendingRecord::Tile(tile) => {
+                    let payload = next_payload.next().unwrap_or_default();
+                    let plane = tile.plane;
+                    let key = tile.key;
+                    let digest = tile.digest;
+                    self.push_record(plane, key, &digest, &payload);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_record(&mut self, plane: u32, key: TileKey, digest: &[u8; 32], payload: &[u8]) {
+        self.body.extend_from_slice(&plane.to_le_bytes());
+        self.body.extend_from_slice(&key.x.to_le_bytes());
+        self.body.extend_from_slice(&key.y.to_le_bytes());
+        self.body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.body.extend_from_slice(digest);
+        self.body.extend_from_slice(payload);
+    }
+
+    /// Emits every still-pending record. Must run before the file is finalized.
+    fn finish(&mut self) -> IoResult<()> {
+        self.flush_pending()
     }
 }
 
@@ -719,7 +846,7 @@ pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
         keys.sort();
         for key in keys {
             if let Some(tile) = layer.tiles.get(&key) {
-                if encoder.encode_tile(tile, i as u32, key, &mut out)? {
+                if encoder.encode_tile(tile, i as u32, key)? {
                     count += 1;
                 }
             }
@@ -729,7 +856,7 @@ pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
             mkeys.sort();
             for key in mkeys {
                 if let Some(tile) = mask.tiles.get(&key) {
-                    if encoder.encode_tile(tile, i as u32 + layer_count, key, &mut out)? {
+                    if encoder.encode_tile(tile, i as u32 + layer_count, key)? {
                         count += 1;
                     }
                 }
@@ -737,6 +864,9 @@ pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
         }
     }
 
+    encoder.finish()?;
+    out.write_all(&encoder.body)?;
+    drop(encoder);
     out.flush()?;
     let mut file = out.into_inner().map_err(|e| e.into_error())?;
     file.seek(SeekFrom::Start(count_offset))?;
