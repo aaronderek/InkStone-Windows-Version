@@ -463,7 +463,24 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
 
         decoded.Platform = ShortcutConfiguration.CurrentPlatform;
         SanitizeOverrides(decoded);
+
+        // SanitizeOverrides() validates each imported entry in isolation only. Installing the result
+        // directly would let a hand-edited file shadow a built-in binding (e.g. moving 保存 onto
+        // Ctrl+N while 新建画布 still owns it), leaving a command unreachable with no UI hint.
+        // Resolve against the imported preset first and reject the import atomically if anything collides.
+        var previous = _configuration;
         _configuration = decoded;
+        RebuildCache();
+        var importedConflicts = GetAllConflicts();
+        if (importedConflicts.Count > 0)
+        {
+            _configuration = previous;
+            RebuildCache();
+            string detail = string.Join("、", importedConflicts
+                .Select(c => $"{c.Action.Title()} ↔ {c.ConflictingAction.Title()}"));
+            throw new InvalidDataException($"该快捷键方案包含互相冲突的绑定：{detail}");
+        }
+
         SaveAndNotify();
     }
 
