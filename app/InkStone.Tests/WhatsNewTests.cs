@@ -101,6 +101,114 @@ public sealed class WhatsNewTests
     }
 
     [TestMethod]
+    public void AutoPresentDisabled_SuppressesAutomaticPresentation_AcrossRelaunchAndUpgrade()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var state = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
+            Assert.IsFalse(state.AutoPresentDisabled);
+            Assert.IsTrue(state.ShouldPresent());
+
+            Assert.IsTrue(state.SetAutoPresentDisabled(true));
+            Assert.IsTrue(state.AutoPresentDisabled);
+            Assert.IsFalse(state.ShouldPresent());
+
+            int shown = 0;
+            Assert.IsFalse(state.TryPresentIfNeeded(() => shown++));
+            Assert.AreEqual(0, shown, "Opt-out must prevent the automatic window.");
+
+            // Relaunch reads the persisted preference.
+            var relaunched = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
+            Assert.IsTrue(relaunched.AutoPresentDisabled);
+            Assert.IsFalse(relaunched.ShouldPresent());
+
+            // A later release must still honour the opt-out.
+            Assert.IsFalse(relaunched.ShouldPresent("9.9.9"));
+
+            // Turning it back off restores the automatic prompt.
+            Assert.IsTrue(relaunched.SetAutoPresentDisabled(false));
+            Assert.IsFalse(relaunched.AutoPresentDisabled);
+            Assert.IsTrue(relaunched.ShouldPresent());
+            Assert.IsTrue(relaunched.TryPresentIfNeeded(() => shown++));
+            Assert.AreEqual(1, shown);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_And_LastSeenVersion_DoNotOverwriteEachOther()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(tempDir);
+
+            store.WriteLastSeenVersion("1.1.5");
+            store.WriteAutoPresentDisabled(true);
+            Assert.AreEqual("1.1.5", store.ReadLastSeenVersion(), "Writing the flag must keep the version.");
+            Assert.IsTrue(store.ReadAutoPresentDisabled());
+
+            store.WriteLastSeenVersion("1.2.0");
+            Assert.AreEqual("1.2.0", store.ReadLastSeenVersion());
+            Assert.IsTrue(store.ReadAutoPresentDisabled(), "Writing the version must keep the flag.");
+
+            store.WriteAutoPresentDisabled(false);
+            Assert.AreEqual("1.2.0", store.ReadLastSeenVersion());
+            Assert.IsFalse(store.ReadAutoPresentDisabled());
+            Assert.IsFalse(File.ReadAllText(store.FilePath).Contains(WhatsNewState.AutoPresentDisabledKeyName),
+                "A cleared flag should not linger in the file.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void LegacyStateFile_WithoutFlag_StillReadsAndDefaultsToAutoPresent()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(tempDir);
+            File.WriteAllText(store.FilePath, "{\n  \"lastSeenWhatsNewVersion\": \"1.1.5\"\n}");
+
+            Assert.AreEqual("1.1.5", store.ReadLastSeenVersion());
+            Assert.IsFalse(store.ReadAutoPresentDisabled());
+
+            var state = new WhatsNewState(store);
+            Assert.IsTrue(state.ShouldPresent(), "A 1.1.5 -> 1.2.0 upgrade without opt-out must still present.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_DoesNotAffectForcedOrManualReplayGate()
+    {
+        var store = new InMemoryWhatsNewStateStore();
+        var state = new WhatsNewState(store);
+        state.SetAutoPresentDisabled(true);
+
+        // The automatic gate is closed...
+        Assert.IsFalse(state.ShouldPresent());
+        // ...but the opt-out is a pure read-side flag: MarkSeen and Reset still behave normally.
+        Assert.IsTrue(state.MarkSeen());
+        Assert.AreEqual("1.2.0", state.LastSeenVersion);
+        Assert.IsTrue(state.AutoPresentDisabled);
+
+        state.Reset();
+        Assert.IsFalse(state.AutoPresentDisabled, "Reset() clears every persisted What's New field.");
+        Assert.IsTrue(state.ShouldPresent());
+    }
+
+    [TestMethod]
     public void PersistBeforeShow_WritesLastSeenVersionBeforeWindowDisplaysOrCrashes()
     {
         string tempDir = CreateTempDir();

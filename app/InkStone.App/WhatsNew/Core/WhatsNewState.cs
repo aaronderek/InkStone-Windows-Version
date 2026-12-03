@@ -12,6 +12,7 @@ public sealed class WhatsNewState
     public const string DisplayVersion = "1.2";
     public const string VersionBadgeText = "v1.2.0";
     public const string StorageKeyName = "lastSeenWhatsNewVersion";
+    public const string AutoPresentDisabledKeyName = "autoPresentDisabled";
 
     private readonly IWhatsNewStateStore _store;
     private string? _markedSeenInSessionVersion;
@@ -32,8 +33,38 @@ public sealed class WhatsNewState
         }
     }
 
+    /// <summary>
+    /// True when the user opted out of the automatic What's New window. Only the automatic startup
+    /// gate honours this; the Help menu replay and <c>--force-whats-new</c> still open the window.
+    /// </summary>
+    public bool AutoPresentDisabled => _store.ReadAutoPresentDisabled();
+
+    /// <summary>
+    /// Persists the "don't show What's New automatically" preference. Returns false (and keeps the
+    /// error in <see cref="LastWriteError"/>) if the write failed, so the UI never throws.
+    /// </summary>
+    public bool SetAutoPresentDisabled(bool disabled)
+    {
+        LastWriteError = null;
+        try
+        {
+            _store.WriteAutoPresentDisabled(disabled);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LastWriteError = ex;
+            return false;
+        }
+    }
+
     public bool ShouldPresent(string currentVersion = CurrentVersion)
     {
+        if (_store.ReadAutoPresentDisabled())
+        {
+            return false;
+        }
+
         if (string.Equals(_markedSeenInSessionVersion, currentVersion, StringComparison.Ordinal))
         {
             return false;

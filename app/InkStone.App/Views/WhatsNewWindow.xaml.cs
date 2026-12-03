@@ -31,6 +31,7 @@ public sealed partial class WhatsNewWindow : Window
 {
     private readonly WhatsNewSystemMonitor _systemMonitor;
     private readonly IShortcutDisplayProvider? _shortcutDisplayProvider;
+    private readonly WhatsNewState? _state;
     private readonly string? _assetBaseDirectory;
     private readonly Button[] _chapterRows;
     private readonly Border[] _chapterIndicators;
@@ -48,6 +49,7 @@ public sealed partial class WhatsNewWindow : Window
     private bool _usingBundledScreenshot;
     private bool _usingMicaBackdrop;
     private bool _hasShownEntrance;
+    private bool _suppressAutoPresentWrite;
 
     public int SelectedIndex => _navigator.SelectedIndex;
     public string HeadlineText => StageHeadlineText.Text;
@@ -68,10 +70,12 @@ public sealed partial class WhatsNewWindow : Window
         ElementTheme requestedTheme,
         IShortcutDisplayProvider? shortcutDisplayProvider,
         Action? onOpenShortcutSettings,
-        string? assetBaseDirectory = null)
+        string? assetBaseDirectory = null,
+        WhatsNewState? state = null)
     {
         InitializeComponent();
 
+        _state = state;
         _shortcutDisplayProvider = shortcutDisplayProvider;
         _onOpenShortcutSettings = onOpenShortcutSettings;
         _assetBaseDirectory = assetBaseDirectory;
@@ -89,6 +93,7 @@ public sealed partial class WhatsNewWindow : Window
         VersionBadgeText.Text = WhatsNewState.VersionBadgeText;
         FooterHintText.Text = WhatsNewContent.FooterHint;
         PrimaryCtaButton.Content = WhatsNewContent.PrimaryCtaTitle;
+        InitializeAutoPresentCheckBox();
 
         RootGrid.RequestedTheme = requestedTheme;
         PopulateStaticChapterLabels();
@@ -714,6 +719,49 @@ public sealed partial class WhatsNewWindow : Window
     private void PagerNext_Click(object sender, RoutedEventArgs e) => SelectChapter(_navigator.SelectedIndex + 1);
 
     private void PrimaryCta_Click(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// Shows the opt-out checkbox only when a state store is wired in (always true in the app) and
+    /// seeds it from the persisted preference without writing back.
+    /// </summary>
+    private void InitializeAutoPresentCheckBox()
+    {
+        if (_state == null)
+        {
+            AutoPresentDisabledCheckBox.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _suppressAutoPresentWrite = true;
+        try
+        {
+            AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
+        }
+        finally
+        {
+            _suppressAutoPresentWrite = false;
+        }
+    }
+
+    private void AutoPresentDisabledCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_closed || _suppressAutoPresentWrite || _state == null) return;
+
+        bool disabled = AutoPresentDisabledCheckBox.IsChecked == true;
+        if (!_state.SetAutoPresentDisabled(disabled))
+        {
+            // Write failed (read-only profile, etc.): revert the visual so it never lies about state.
+            _suppressAutoPresentWrite = true;
+            try
+            {
+                AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
+            }
+            finally
+            {
+                _suppressAutoPresentWrite = false;
+            }
+        }
+    }
 
     private void ChapterAction_Click(object sender, RoutedEventArgs e)
     {

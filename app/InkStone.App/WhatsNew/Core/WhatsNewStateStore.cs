@@ -12,6 +12,14 @@ public interface IWhatsNewStateStore
     string? ReadLastSeenVersion();
     void WriteLastSeenVersion(string version);
     void Reset();
+
+    /// <summary>
+    /// True when the user ticked "don't show What's New automatically again". Manual replay from
+    /// the Help menu is never affected.
+    /// </summary>
+    bool ReadAutoPresentDisabled() => false;
+
+    void WriteAutoPresentDisabled(bool disabled) { }
 }
 
 /// <summary>
@@ -20,6 +28,7 @@ public interface IWhatsNewStateStore
 public sealed class InMemoryWhatsNewStateStore : IWhatsNewStateStore
 {
     private string? _lastSeenVersion;
+    private bool _autoPresentDisabled;
 
     public InMemoryWhatsNewStateStore(string? initialVersion = null)
     {
@@ -34,7 +43,15 @@ public sealed class InMemoryWhatsNewStateStore : IWhatsNewStateStore
         _lastSeenVersion = version;
     }
 
-    public void Reset() => _lastSeenVersion = null;
+    public void Reset()
+    {
+        _lastSeenVersion = null;
+        _autoPresentDisabled = false;
+    }
+
+    public bool ReadAutoPresentDisabled() => _autoPresentDisabled;
+
+    public void WriteAutoPresentDisabled(bool disabled) => _autoPresentDisabled = disabled;
 }
 
 /// <summary>
@@ -70,32 +87,53 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
         FilePath = Path.Combine(_directory, FileName);
     }
 
-    public string? ReadLastSeenVersion()
-    {
-        try
-        {
-            if (!File.Exists(FilePath)) return null;
-            using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (stream.Length is 0 or > 16 * 1024) return null;
-            using var doc = JsonDocument.Parse(stream);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
-            if (doc.RootElement.TryGetProperty(WhatsNewState.StorageKeyName, out var prop) &&
-                prop.ValueKind == JsonValueKind.String)
-            {
-                string? value = prop.GetString();
-                return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-            }
-            return null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
-    }
+    public string? ReadLastSeenVersion() => ReadFields().LastSeenVersion;
+
+    public bool ReadAutoPresentDisabled() => ReadFields().AutoPresentDisabled;
 
     public void WriteLastSeenVersion(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        var current = ReadFields();
+        WriteFields(version.Trim(), current.AutoPresentDisabled);
+    }
+
+    public void WriteAutoPresentDisabled(bool disabled)
+    {
+        var current = ReadFields();
+        WriteFields(current.LastSeenVersion, disabled);
+    }
+
+    private (string? LastSeenVersion, bool AutoPresentDisabled) ReadFields()
+    {
+        try
+        {
+            if (!File.Exists(FilePath)) return (null, false);
+            using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length is 0 or > 16 * 1024) return (null, false);
+            using var doc = JsonDocument.Parse(stream);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return (null, false);
+
+            string? version = null;
+            if (doc.RootElement.TryGetProperty(WhatsNewState.StorageKeyName, out var prop) &&
+                prop.ValueKind == JsonValueKind.String)
+            {
+                string? value = prop.GetString();
+                version = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            }
+
+            bool disabled = doc.RootElement.TryGetProperty(WhatsNewState.AutoPresentDisabledKeyName, out var flag) &&
+                flag.ValueKind == JsonValueKind.True;
+            return (version, disabled);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return (null, false);
+        }
+    }
+
+    private void WriteFields(string? version, bool autoPresentDisabled)
+    {
         Directory.CreateDirectory(_directory);
 
         string tempPath = Path.Combine(_directory, $"whats_new_state.{Guid.NewGuid():N}.tmp");
@@ -106,7 +144,14 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
                 using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions { Indented = true }))
                 {
                     writer.WriteStartObject();
-                    writer.WriteString(WhatsNewState.StorageKeyName, version.Trim());
+                    if (version is not null)
+                    {
+                        writer.WriteString(WhatsNewState.StorageKeyName, version);
+                    }
+                    if (autoPresentDisabled)
+                    {
+                        writer.WriteBoolean(WhatsNewState.AutoPresentDisabledKeyName, true);
+                    }
                     writer.WriteEndObject();
                     writer.Flush();
                 }

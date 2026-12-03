@@ -392,6 +392,17 @@
                         Click="PrimaryCta_Click"
                         AutomationProperties.AutomationId="BtnWhatsNewStart"
                         AutomationProperties.Name="开始创作" />
+                    <CheckBox
+                        x:Name="AutoPresentDisabledCheckBox"
+                        Content="不再自动显示新特性"
+                        HorizontalAlignment="Center"
+                        MinWidth="0"
+                        FontFamily="Microsoft YaHei UI"
+                        FontSize="12"
+                        Checked="AutoPresentDisabledCheckBox_Changed"
+                        Unchecked="AutoPresentDisabledCheckBox_Changed"
+                        AutomationProperties.AutomationId="ChkWhatsNewDontShowAgain"
+                        AutomationProperties.Name="不再自动显示新特性" />
                     <TextBlock
                         x:Name="FooterHintText"
                         Text="随时可在「帮助 → 砚绘新特性」重温"
