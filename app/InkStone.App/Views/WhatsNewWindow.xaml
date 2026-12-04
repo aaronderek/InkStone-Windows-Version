@@ -399,8 +399,7 @@
                         MinWidth="0"
                         FontFamily="Microsoft YaHei UI"
                         FontSize="12"
-                        Checked="AutoPresentDisabledCheckBox_Changed"
-                        Unchecked="AutoPresentDisabledCheckBox_Changed"
+                        Click="AutoPresentDisabledCheckBox_Click"
                         AutomationProperties.AutomationId="ChkWhatsNewDontShowAgain"
                         AutomationProperties.Name="不再自动显示新特性" />
                     <TextBlock

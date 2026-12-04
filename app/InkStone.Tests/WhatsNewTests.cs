@@ -554,6 +554,69 @@ public sealed class WhatsNewTests
         Assert.IsFalse(weakRef.IsAlive, "Unsubscribed What's New shortcut listener must be garbage-collectable with zero retained references.");
     }
 
+    private sealed class ThrowingWriteStore : IWhatsNewStateStore
+    {
+        private readonly Exception _error;
+
+        public ThrowingWriteStore(Exception error) => _error = error;
+
+        public string? ReadLastSeenVersion() => WhatsNewState.CurrentVersion;
+
+        public void WriteLastSeenVersion(string version) { }
+
+        public void Reset() { }
+
+        public bool ReadAutoPresentDisabled() => false;
+
+        public void WriteAutoPresentDisabled(bool disabled) => throw _error;
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_WriteFailureIsReportedInsteadOfThrowing()
+    {
+        // The preference write runs from the window's Click handler. An exception escaping that handler
+        // tears the whole app down, so every failure has to come back as a false return value instead.
+        var cases = new Exception[]
+        {
+            new IOException("disk full"),
+            new UnauthorizedAccessException("access denied"),
+            new InvalidOperationException("unexpected store failure"),
+        };
+
+        foreach (Exception error in cases)
+        {
+            var state = new WhatsNewState(new ThrowingWriteStore(error));
+
+            Assert.IsFalse(state.SetAutoPresentDisabled(true), $"{error.GetType().Name} must be reported as a failed write.");
+            Assert.IsNotNull(state.LastWriteError);
+            Assert.AreEqual(error.GetType(), state.LastWriteError!.GetType());
+            Assert.IsFalse(state.AutoPresentDisabled, "A failed write must not report the opt-out as saved.");
+            Assert.IsTrue(state.ShouldPresent("9.9.9"), "A failed write must leave the automatic gate intact.");
+        }
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_UnwritableStateFile_ReportsFalseAndStaysOff()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            // A directory sitting where the state file belongs makes the atomic move fail.
+            Directory.CreateDirectory(Path.Combine(tempDir, FileWhatsNewStateStore.FileName));
+
+            var state = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
+
+            Assert.IsFalse(state.SetAutoPresentDisabled(true));
+            Assert.IsNotNull(state.LastWriteError);
+            Assert.IsFalse(state.AutoPresentDisabled);
+            Assert.IsTrue(state.ShouldPresent("9.9.9"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class DisposableSubscriber : IDisposable
     {
         private IShortcutDisplayProvider? _provider;

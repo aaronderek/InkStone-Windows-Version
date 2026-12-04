@@ -49,7 +49,6 @@ public sealed partial class WhatsNewWindow : Window
     private bool _usingBundledScreenshot;
     private bool _usingMicaBackdrop;
     private bool _hasShownEntrance;
-    private bool _suppressAutoPresentWrite;
 
     public int SelectedIndex => _navigator.SelectedIndex;
     public string HeadlineText => StageHeadlineText.Text;
@@ -722,7 +721,7 @@ public sealed partial class WhatsNewWindow : Window
 
     /// <summary>
     /// Shows the opt-out checkbox only when a state store is wired in (always true in the app) and
-    /// seeds it from the persisted preference without writing back.
+    /// seeds it from the persisted preference.
     /// </summary>
     private void InitializeAutoPresentCheckBox()
     {
@@ -732,35 +731,30 @@ public sealed partial class WhatsNewWindow : Window
             return;
         }
 
-        _suppressAutoPresentWrite = true;
-        try
-        {
-            AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
-        }
-        finally
-        {
-            _suppressAutoPresentWrite = false;
-        }
+        AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
     }
 
-    private void AutoPresentDisabledCheckBox_Changed(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// Persists the opt-out preference on user activation. This is wired to <see cref="ButtonBase.Click"/>
+    /// rather than Checked/Unchecked on purpose: writing <c>IsChecked</c> back from a Checked handler
+    /// re-enters the ToggleButton's own toggle state machine and, when the write keeps failing, turns into
+    /// an endless Checked/revert loop that locks up the window.
+    /// </summary>
+    private void AutoPresentDisabledCheckBox_Click(object sender, RoutedEventArgs e)
     {
-        if (_closed || _suppressAutoPresentWrite || _state == null) return;
+        if (_closed || _state == null) return;
 
         bool disabled = AutoPresentDisabledCheckBox.IsChecked == true;
-        if (!_state.SetAutoPresentDisabled(disabled))
+        if (_state.SetAutoPresentDisabled(disabled)) return;
+
+        // The preference could not be written (read-only or full profile, denied ACL, ...). Put the tick
+        // back to the persisted value on a later dispatcher turn so the user never sees an unsaved state,
+        // and so the revert is not raised from inside the control's own click handling.
+        DispatcherQueue.TryEnqueue(() =>
         {
-            // Write failed (read-only profile, etc.): revert the visual so it never lies about state.
-            _suppressAutoPresentWrite = true;
-            try
-            {
-                AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
-            }
-            finally
-            {
-                _suppressAutoPresentWrite = false;
-            }
-        }
+            if (_closed) return;
+            AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
+        });
     }
 
     private void ChapterAction_Click(object sender, RoutedEventArgs e)

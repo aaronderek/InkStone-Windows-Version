@@ -41,7 +41,9 @@ public sealed class WhatsNewState
 
     /// <summary>
     /// Persists the "don't show What's New automatically" preference. Returns false (and keeps the
-    /// error in <see cref="LastWriteError"/>) if the write failed, so the UI never throws.
+    /// error in <see cref="LastWriteError"/>) if the write failed, so the UI never throws. Every failure
+    /// is reported here rather than escaping: this runs from a window event handler, where an escaping
+    /// exception tears down the process.
     /// </summary>
     public bool SetAutoPresentDisabled(bool disabled)
     {
@@ -51,7 +53,7 @@ public sealed class WhatsNewState
             _store.WriteAutoPresentDisabled(disabled);
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LastWriteError = ex;
             return false;
