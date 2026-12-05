@@ -21,6 +21,14 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Expected a three-part app version in $project."
 }
 
+$infoVersion = Select-Xml -LiteralPath $project -XPath '/Project/PropertyGroup/InformationalVersion' |
+    Select-Object -First 1 | ForEach-Object { $_.Node.InnerText.Trim() }
+$displayVersion = if (-not [string]::IsNullOrWhiteSpace($infoVersion)) { $infoVersion } else { $version }
+$packageVersion = ($displayVersion -replace '[\s\(\)]+', '').Trim()
+if ($packageVersion -notmatch '^\d+\.\d+\.\d+[A-Za-z0-9._-]*$') {
+    throw "Derived invalid package version '$packageVersion' from '$displayVersion'."
+}
+
 $rawMinOs = Select-Xml -LiteralPath $project -XPath '/Project/PropertyGroup/TargetPlatformMinVersion' |
     ForEach-Object { $_.Node.InnerText.Trim() }
 if ($rawMinOs -notmatch '^(\d+\.\d+\.\d+)(?:\.0)?$') {
@@ -49,7 +57,7 @@ foreach ($relAsset in $requiredRepoAssets) {
 
 $dist = Join-Path $repo 'dist'
 $publish = Join-Path $dist ("publish-" + [guid]::NewGuid())
-$setupName = "InkStone-$version-Windows-x64-Setup.exe"
+$setupName = "InkStone-$packageVersion-Windows-x64-Setup.exe"
 $setupPath = Join-Path $dist $setupName
 New-Item -ItemType Directory -Path $publish -Force | Out-Null
 
@@ -80,6 +88,7 @@ try {
         'coreclr.dll',
         'InkStone.App.pri',
         'MainWindow.xbf',
+        'Views\AboutDialog.xbf',
         'Views\ShortcutManagerWindow.xbf',
         'Views\WhatsNewWindow.xbf',
         'Assets\WhatsNew\whatsnew-eraser-dark.png',
@@ -101,7 +110,7 @@ try {
         }
     }
 
-    & $compiler "/DAppVersion=$version" "/DMinOsVersion=$minOsVersion" "/DPublishDir=$publish" "/DOutputDir=$dist" $installer
+    & $compiler "/DAppVersion=$version" "/DAppDisplayVersion=$displayVersion" "/DPackageVersion=$packageVersion" "/DMinOsVersion=$minOsVersion" "/DPublishDir=$publish" "/DOutputDir=$dist" $installer
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup exited with code $LASTEXITCODE."
     }

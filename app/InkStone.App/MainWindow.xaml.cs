@@ -1054,12 +1054,21 @@ public sealed partial class MainWindow : Window
 
     private async void MenuAbout_Click(object sender, RoutedEventArgs e)
     {
+        var dialog = CreateAboutDialog();
+        await dialog.ShowAsync();
+    }
+
+    internal AboutDialog CreateAboutDialog()
+    {
         var assembly = typeof(MainWindow).Assembly;
         string product = assembly.GetCustomAttribute<AssemblyProductAttribute>()!.Product;
-        string version = assembly.GetName().Version!.ToString(3);
+        string? infoVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        string version = !string.IsNullOrWhiteSpace(infoVersion)
+            ? infoVersion.Split('+', 2)[0].Trim()
+            : assembly.GetName().Version!.ToString(3);
         string copyright = assembly.GetCustomAttribute<AssemblyCopyrightAttribute>()!.Copyright;
-        var noticesLink = new HyperlinkButton { Content = "查看第三方许可与署名", Padding = new Thickness(0) };
-        noticesLink.Click += async (_, _) =>
+
+        async Task OpenNoticesAsync()
         {
             try
             {
@@ -1075,10 +1084,9 @@ public sealed partial class MainWindow : Window
             {
                 ViewModel.RaiseNotification($"无法打开许可文件：{ex.Message}");
             }
-        };
+        }
 
-        var logsLink = new HyperlinkButton { Content = "打开日志文件夹", Padding = new Thickness(0) };
-        logsLink.Click += async (_, _) =>
+        async Task OpenLogsAsync()
         {
             try
             {
@@ -1090,34 +1098,18 @@ public sealed partial class MainWindow : Window
             {
                 ViewModel.RaiseNotification($"无法打开日志文件夹：{ex.Message}");
             }
-        };
+        }
 
-        var linksRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
-        linksRow.Children.Add(noticesLink);
-        linksRow.Children.Add(logsLink);
-
-        var details = new StackPanel { Spacing = 8 };
-        details.Children.Add(new TextBlock { Text = $"版本 {version}  ·  MIT License" });
-        details.Children.Add(new TextBlock { Text = copyright });
-        details.Children.Add(linksRow);
-        details.Children.Add(new Expander
-        {
-            Header = "GPU 渲染信息",
-            Content = new TextBlock
-            {
-                Text = ViewModel.Session.GetGpuInfoJson() ?? "Direct3D 12",
-                TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true,
-            },
-        });
-
-        var dialog = new ContentDialog
+        return new AboutDialog(
+            productName: product,
+            version: version,
+            copyright: copyright,
+            gpuInfoJson: ViewModel.Session.GetGpuInfoJson(),
+            openNoticesAsync: OpenNoticesAsync,
+            openLogsAsync: OpenLogsAsync)
         {
             XamlRoot = WindowRootGrid.XamlRoot,
-            Title = product,
-            CloseButtonText = "确定",
-            Content = details,
+            RequestedTheme = WindowRootGrid.RequestedTheme,
         };
-        await dialog.ShowAsync();
     }
 }
