@@ -1466,6 +1466,23 @@ pub unsafe extern "C" fn inkstone_selection_invert(engine: *mut InkEngine) -> In
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn inkstone_selection_refine(
+    engine: *mut InkEngine,
+    expand: i32,
+    feather: f32,
+) -> InkStatus {
+    ffi_guard(|| {
+        if engine.is_null() {
+            return Err(InkError::NullPointer("engine".into()));
+        }
+        if !feather.is_finite() || feather < 0.0 {
+            return Err(InkError::InvalidArg("选区羽化半径无效".into()));
+        }
+        (*engine).inner.lock().refine_selection(expand, feather)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn inkstone_selection_from_layer_alpha(
     engine: *mut InkEngine,
     layer_id: InkUuid,

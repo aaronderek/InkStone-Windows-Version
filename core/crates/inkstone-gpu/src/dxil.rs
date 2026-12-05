@@ -19,6 +19,7 @@ pub const BAKE_MERGE_BACKDROP_PINGPONG: &[u8] = include_bytes!(concat!(env!("OUT
 pub const APPLY_LAYER_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/applyLayerMask.dxil"));
 pub const INVERT_LAYER_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/invertLayerMask.dxil"));
 pub const PASTE_LAYER_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pasteLayerMask.dxil"));
+pub const PASS_THROUGH_MIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passThroughMix.dxil"));
 
 pub const THUMBNAIL_GROUND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/thumbnailGround.dxil"));
 pub const THUMBNAIL_TILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/thumbnailTile.dxil"));

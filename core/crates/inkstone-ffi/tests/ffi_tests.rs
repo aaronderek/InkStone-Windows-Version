@@ -875,3 +875,110 @@ fn ffi_issues_17_19_cow_off_lock_snapshots_revision_guard_and_concurrent_paint()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_v1_2_1_selection_refine_and_library_import_notification_forwarding() {
+    let dir = std::env::temp_dir().join(format!("inkstone_ffi_v121_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib_root = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+
+    // Build a minimal 4x4 PSD with a TySh text block and unknown blend mode ("vLit")
+    // so importing it produces a structured ImportReport notification.
+    let psd_file = dir.join("warn.psd");
+    let mut layer_info = Vec::new();
+    layer_info.extend_from_slice(&1i16.to_be_bytes());
+    layer_info.extend_from_slice(&0i32.to_be_bytes());
+    layer_info.extend_from_slice(&0i32.to_be_bytes());
+    layer_info.extend_from_slice(&4i32.to_be_bytes());
+    layer_info.extend_from_slice(&4i32.to_be_bytes());
+    layer_info.extend_from_slice(&3u16.to_be_bytes());
+    let ch = vec![0u8, 0u8, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200];
+    for cid in [0i16, 1, 2] {
+        layer_info.extend_from_slice(&cid.to_be_bytes());
+        layer_info.extend_from_slice(&(ch.len() as u32).to_be_bytes());
+    }
+    layer_info.extend_from_slice(b"8BIMvLit");
+    layer_info.extend_from_slice(&[255, 0, 0, 0]);
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&0u32.to_be_bytes());
+    extra.extend_from_slice(&0u32.to_be_bytes());
+    extra.extend_from_slice(&[4, b'T', b'e', b'x', b't', 0, 0, 0]);
+    extra.extend_from_slice(b"8BIMTySh");
+    extra.extend_from_slice(&4u32.to_be_bytes());
+    extra.extend_from_slice(&[0u8; 4]);
+    layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+    layer_info.extend_from_slice(&extra);
+    for _ in 0..3 {
+        layer_info.extend_from_slice(&ch);
+    }
+    let mut psd = Vec::new();
+    psd.extend_from_slice(b"8BPS");
+    psd.extend_from_slice(&1u16.to_be_bytes());
+    psd.extend_from_slice(&[0u8; 6]);
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&4u32.to_be_bytes());
+    psd.extend_from_slice(&4u32.to_be_bytes());
+    psd.extend_from_slice(&8u16.to_be_bytes());
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    let mut lm = Vec::new();
+    lm.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+    lm.extend_from_slice(&layer_info);
+    psd.extend_from_slice(&(lm.len() as u32).to_be_bytes());
+    psd.extend_from_slice(&lm);
+    psd.extend_from_slice(&0u16.to_be_bytes());
+    std::fs::write(&psd_file, &psd).unwrap();
+    let psd_c = CString::new(psd_file.to_string_lossy().as_ref()).unwrap();
+
+    unsafe {
+        let lib = inkstone_library_open(lib_root.as_ptr());
+        assert!(!lib.is_null());
+        let eng = inkstone_engine_create(128, 128, 300, 0, INK_TRUE);
+        assert!(!eng.is_null());
+
+        // 1. inkstone_selection_refine expands and feathers the active selection cleanly.
+        let pts = [
+            InkPoint { x: 40.0, y: 40.0 },
+            InkPoint { x: 80.0, y: 40.0 },
+            InkPoint { x: 80.0, y: 80.0 },
+            InkPoint { x: 40.0, y: 80.0 },
+        ];
+        assert_eq!(inkstone_selection_lasso(eng, pts.as_ptr(), pts.len(), 0), INK_OK);
+        let mut before = InkRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        let mut has_sel = INK_FALSE;
+        assert_eq!(inkstone_selection_get_bounds(eng, &mut before, &mut has_sel), INK_OK);
+        assert_eq!(has_sel, INK_TRUE);
+
+        assert_eq!(inkstone_selection_refine(ptr::null_mut(), 4, 2.0), INK_ERR_NULL_POINTER);
+        assert_eq!(inkstone_selection_refine(eng, 0, -1.0), INK_ERR_INVALID_ARG);
+        assert_eq!(inkstone_selection_refine(eng, 0, f32::NAN), INK_ERR_INVALID_ARG);
+        assert_eq!(inkstone_selection_refine(eng, 5, 2.0), INK_OK);
+
+        let mut after = InkRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        assert_eq!(inkstone_selection_get_bounds(eng, &mut after, &mut has_sel), INK_OK);
+        assert_eq!(has_sel, INK_TRUE);
+        assert!(
+            after.width > before.width && after.height > before.height,
+            "refined selection bounds must grow: before={before:?}, after={after:?}"
+        );
+
+        // 2. inkstone_library_import_project must forward candidate import notifications to `eng`.
+        let mut project_id = InkUuid::ZERO;
+        assert_eq!(
+            inkstone_library_import_project(lib, eng, psd_c.as_ptr(), InkUuid::ZERO, &mut project_id),
+            INK_OK
+        );
+        let mut note: *mut std::ffi::c_char = ptr::null_mut();
+        assert_eq!(inkstone_engine_take_notification(eng, &mut note), INK_OK);
+        assert!(!note.is_null(), "library PSD import must forward downgrade warning notification");
+        let msg = take_c_string(note);
+        assert!(msg.contains("文字图层"), "expected text-layer warning, got: {msg}");
+        assert!(msg.contains("混合模式"), "expected unknown-blend warning, got: {msg}");
+
+        inkstone_engine_destroy(eng);
+        inkstone_library_destroy(lib);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

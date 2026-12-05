@@ -33,6 +33,7 @@ const SHADERS: &[ShaderJob] = &[
     ShaderJob { out_name: "applyLayerMask", file: "compositing.hlsl", entry: "applyLayerMask", profile: "cs_6_0", defines: &["ENTRY_APPLY_LAYER_MASK"] },
     ShaderJob { out_name: "invertLayerMask", file: "compositing.hlsl", entry: "invertLayerMask", profile: "cs_6_0", defines: &["ENTRY_INVERT_LAYER_MASK"] },
     ShaderJob { out_name: "pasteLayerMask", file: "compositing.hlsl", entry: "pasteLayerMask", profile: "cs_6_0", defines: &["ENTRY_PASTE_LAYER_MASK"] },
+    ShaderJob { out_name: "passThroughMix", file: "compositing.hlsl", entry: "passThroughMix", profile: "cs_6_0", defines: &["ENTRY_PASS_THROUGH_MIX"] },
 
     ShaderJob { out_name: "thumbnailGround", file: "thumbnail.hlsl", entry: "thumbnailGround", profile: "cs_6_0", defines: &["ENTRY_THUMB_GROUND"] },
     ShaderJob { out_name: "thumbnailTile", file: "thumbnail.hlsl", entry: "thumbnailTile", profile: "cs_6_0", defines: &["ENTRY_THUMB_TILE"] },

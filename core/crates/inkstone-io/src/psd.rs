@@ -8,10 +8,13 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use flate2::{Decompress, FlushDecompress, Status};
+
 use crate::error::{IoError, IoResult};
 use crate::types::{
-    BlendMode, CanvasColorSpace, LayerData, LayerInfo, LayerKind, LayerMaskData, PaintingDocument,
-    TileKey, TilePayload, DEFAULT_DPI, MAX_CANVAS_SIDE, MAX_LAYERS, TILE_BYTES, TILE_SIDE,
+    BlendMode, CanvasColorSpace, ImportOutcome, ImportReport, ImportWarning, LayerData, LayerInfo,
+    LayerKind, LayerMaskData, PaintingDocument, TileKey, TilePayload, DEFAULT_DPI, MAX_CANVAS_SIDE,
+    MAX_LAYERS, TILE_BYTES, TILE_SIDE,
 };
 
 struct StreamReader<R: Read + Seek> {
@@ -156,6 +159,7 @@ struct LayerRecord {
     right: i32,
     channels: Vec<ChannelMeta>,
     blend: BlendMode,
+    pass_through: bool,
     opacity: f32,
     clipped: bool,
     alpha_lock: bool,
@@ -174,6 +178,124 @@ impl LayerRecord {
     }
 }
 
+/// Streaming row-by-row zlib decoder for PSD channel compression 2 (ZIP) and 3 (ZIP + horizontal
+/// prediction). Holds ~64 KiB of scratch state per channel regardless of canvas size and enforces
+/// an exact `width * height` decompressed byte ceiling against ZIP bombs.
+struct ZipStream {
+    decompress: Decompress,
+    file_pos: u64,
+    file_end: u64,
+    in_buf: Vec<u8>,
+    in_pos: usize,
+    in_len: usize,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    row_width: usize,
+    next_row: i64,
+    expected_total: u64,
+    predicted: bool,
+    stream_end: bool,
+}
+
+impl ZipStream {
+    fn new(start: u64, end: u64, width: i64, height: i64, predicted: bool) -> IoResult<Self> {
+        let row_width = usize::try_from(width)
+            .map_err(|_| IoError::Format("PSD ZIP 通道宽度溢出。".into()))?;
+        let expected_total = (width as u64)
+            .checked_mul(height as u64)
+            .ok_or_else(|| IoError::Format("PSD ZIP 通道尺寸溢出。".into()))?;
+        let out_cap = row_width.clamp(4096, 32 * 1024);
+        Ok(Self {
+            decompress: Decompress::new(true),
+            file_pos: start,
+            file_end: end,
+            in_buf: Vec::new(),
+            in_pos: 0,
+            in_len: 0,
+            out_buf: Vec::with_capacity(out_cap),
+            out_pos: 0,
+            row_width,
+            next_row: 0,
+            expected_total,
+            predicted,
+            stream_end: false,
+        })
+    }
+
+    fn read_next_row<R: Read + Seek>(
+        &mut self,
+        reader: &mut StreamReader<R>,
+        row_out: &mut [u8],
+    ) -> IoResult<()> {
+        debug_assert_eq!(row_out.len(), self.row_width);
+        let mut filled = 0usize;
+        while filled < self.row_width {
+            if self.out_pos < self.out_buf.len() {
+                let avail = (self.out_buf.len() - self.out_pos).min(self.row_width - filled);
+                row_out[filled..filled + avail]
+                    .copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + avail]);
+                self.out_pos += avail;
+                filled += avail;
+                continue;
+            }
+            self.out_buf.clear();
+            self.out_pos = 0;
+
+            if self.stream_end {
+                return Err(IoError::Format("PSD ZIP 通道数据提前结束。".into()));
+            }
+            if self.in_pos == self.in_len && self.file_pos < self.file_end {
+                let to_read = (self.file_end - self.file_pos).min(16 * 1024) as usize;
+                self.in_buf.resize(to_read, 0);
+                reader.seek(self.file_pos)?;
+                reader.read_exact_into(&mut self.in_buf)?;
+                self.file_pos += to_read as u64;
+                self.in_pos = 0;
+                self.in_len = to_read;
+            }
+
+            let before_in = self.decompress.total_in();
+            let before_out = self.decompress.total_out();
+            if before_out >= self.expected_total {
+                return Err(IoError::Format("PSD ZIP 通道解压长度超出上限。".into()));
+            }
+            let status = self
+                .decompress
+                .decompress_vec(
+                    &self.in_buf[self.in_pos..self.in_len],
+                    &mut self.out_buf,
+                    FlushDecompress::None,
+                )
+                .map_err(|_| IoError::Format("PSD ZIP 通道解压失败。".into()))?;
+            let consumed = (self.decompress.total_in() - before_in) as usize;
+            let produced = (self.decompress.total_out() - before_out) as usize;
+            self.in_pos += consumed;
+
+            if self.decompress.total_out() > self.expected_total {
+                return Err(IoError::Format("PSD ZIP 通道解压长度超出上限。".into()));
+            }
+            if status == Status::StreamEnd {
+                self.stream_end = true;
+            }
+            if consumed == 0 && produced == 0 {
+                if self.in_pos == self.in_len && self.file_pos < self.file_end {
+                    continue;
+                }
+                return Err(IoError::Format("PSD ZIP 通道数据不完整。".into()));
+            }
+        }
+
+        self.next_row += 1;
+        if self.predicted {
+            // PSD compression 3: per-channel horizontal differencing (TIFF predictor 2, no PNG filter byte).
+            for x in 1..self.row_width {
+                row_out[x] = row_out[x].wrapping_add(row_out[x - 1]);
+            }
+        }
+        Ok(())
+    }
+}
+
 enum ChannelStorage {
     Raw {
         start: u64,
@@ -185,6 +307,7 @@ enum ChannelStorage {
         /// and `offsets[i + 1]` is its end offset.
         offsets: Vec<u64>,
     },
+    Zip(ZipStream),
 }
 
 struct ChannelPlane {
@@ -196,8 +319,9 @@ struct ChannelPlane {
 }
 
 impl ChannelPlane {
+    #[allow(clippy::too_many_arguments)]
     fn stripe<R: Read + Seek>(
-        &self,
+        &mut self,
         reader: &mut StreamReader<R>,
         x_start: i64,
         x_end: i64,
@@ -221,6 +345,26 @@ impl ChannelPlane {
         let col_start = (x0 - self.left) as usize;
         let col_end = (x1 - self.left) as usize;
         let col_len = col_end - col_start;
+
+        if let ChannelStorage::Zip(zip) = &mut self.storage {
+            let w = self.width as usize;
+            row_scratch.resize(w, 0);
+            let target_first = y0 - self.top;
+            if target_first < zip.next_row {
+                return Err(IoError::Format("PSD ZIP 条带读取顺序异常。".into()));
+            }
+            while zip.next_row < target_first {
+                zip.read_next_row(reader, &mut row_scratch[..w])?;
+            }
+            for doc_y in y0..y1 {
+                zip.read_next_row(reader, &mut row_scratch[..w])?;
+                let dst_row_offset =
+                    ((doc_y - y_start) as usize) * stripe_w + ((x0 - x_start) as usize);
+                bytes[dst_row_offset..dst_row_offset + col_len]
+                    .copy_from_slice(&row_scratch[col_start..col_end]);
+            }
+            return Ok(bytes);
+        }
 
         for doc_y in y0..y1 {
             let dst_row_offset = ((doc_y - y_start) as usize) * stripe_w + ((x0 - x_start) as usize);
@@ -247,6 +391,7 @@ impl ChannelPlane {
                         dst,
                     )?;
                 }
+                ChannelStorage::Zip(_) => unreachable!(),
             }
         }
         Ok(bytes)
@@ -301,6 +446,11 @@ fn unpack_packbits_row(
 
 /// Imports a layered PSD file using memory-bounded streaming stripe decoding.
 pub fn import_psd(path: &Path) -> IoResult<PaintingDocument> {
+    Ok(import_psd_with_report(path)?.document)
+}
+
+/// Imports a layered PSD file along with structured downgrade/fallback diagnostics.
+pub fn import_psd_with_report(path: &Path) -> IoResult<ImportOutcome> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     let mut r = StreamReader::new(reader)?;
@@ -314,11 +464,87 @@ pub fn import_psd(path: &Path) -> IoResult<PaintingDocument> {
 
 /// Imports a PSD from an in-memory byte cursor (convenient for unit tests).
 pub fn import_psd_bytes(bytes: &[u8], layer_name: &str) -> IoResult<PaintingDocument> {
+    Ok(import_psd_bytes_with_report(bytes, layer_name)?.document)
+}
+
+/// Imports a PSD from an in-memory byte cursor along with structured downgrade/fallback diagnostics.
+pub fn import_psd_bytes_with_report(bytes: &[u8], layer_name: &str) -> IoResult<ImportOutcome> {
     let mut r = StreamReader::new(std::io::Cursor::new(bytes))?;
     parse_psd(&mut r, layer_name)
 }
 
-fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> IoResult<PaintingDocument> {
+#[derive(Default)]
+struct PsdImportStats {
+    text_layers: usize,
+    smart_objects: usize,
+    fill_layers: usize,
+    adjustment_layers: usize,
+    layer_styles: usize,
+    vector_masks: usize,
+    unknown_blend_count: usize,
+    unknown_blend_keys: Vec<String>,
+}
+
+impl PsdImportStats {
+    fn record_unknown_blend(&mut self, key: &str) {
+        self.unknown_blend_count += 1;
+        if !self.unknown_blend_keys.iter().any(|k| k == key) {
+            self.unknown_blend_keys.push(key.to_string());
+        }
+    }
+
+    fn into_warnings(self) -> Vec<ImportWarning> {
+        let mut warnings = Vec::new();
+        if self.text_layers > 0
+            || self.smart_objects > 0
+            || self.fill_layers > 0
+            || self.adjustment_layers > 0
+            || self.layer_styles > 0
+            || self.vector_masks > 0
+        {
+            warnings.push(ImportWarning::PsdSemanticDowngrade {
+                text_layers: self.text_layers,
+                smart_objects: self.smart_objects,
+                fill_layers: self.fill_layers,
+                adjustment_layers: self.adjustment_layers,
+                layer_styles: self.layer_styles,
+                vector_masks: self.vector_masks,
+            });
+        }
+        if self.unknown_blend_count > 0 {
+            warnings.push(ImportWarning::PsdUnknownBlendModes {
+                count: self.unknown_blend_count,
+                keys: self.unknown_blend_keys,
+            });
+        }
+        warnings
+    }
+}
+
+fn is_psd_adjustment_key(key: &str) -> bool {
+    matches!(
+        key,
+        "levl"
+            | "curv"
+            | "expA"
+            | "vibA"
+            | "hue "
+            | "hue2"
+            | "blnc"
+            | "blwh"
+            | "phfl"
+            | "mixr"
+            | "clrL"
+            | "nvrt"
+            | "post"
+            | "thrs"
+            | "grdm"
+            | "selc"
+            | "brit"
+    )
+}
+
+fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> IoResult<ImportOutcome> {
     if r.remaining() < 26 {
         return Err(IoError::Format("PSD 文件头不完整。".into()));
     }
@@ -336,6 +562,12 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     if !(1..=MAX_CANVAS_SIDE).contains(&width) || !(1..=MAX_CANVAS_SIDE).contains(&height) {
         return Err(IoError::Format("PSD 画布尺寸超出支持范围（最大 8192 像素）。".into()));
     }
+    // Fail fast on unsupported bit depths or color modes rather than routing through composite fallback.
+    if depth != 8 || (color_mode != 1 && color_mode != 3) {
+        return Err(IoError::Unsupported(format!(
+            "仅支持 8 位 RGB 或灰度 PSD（当前 depth={depth}, colorMode={color_mode}）。"
+        )));
+    }
 
     // Color Mode Data section
     let color_mode_len = u64::from(r.read_u32_be()?);
@@ -343,6 +575,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
 
     // Image Resources section
     let mut dpi = DEFAULT_DPI;
+    let mut dpi_explicit = false;
     let mut color_space = CanvasColorSpace::SRgb;
     let resources_len = u64::from(r.read_u32_be()?);
     let resources_end = r.pos + resources_len;
@@ -373,6 +606,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             let raw_dpi = if h_res_unit == 2 { h_res * 2.54 } else { h_res };
             if raw_dpi.is_finite() && raw_dpi >= 1.0 {
                 dpi = (raw_dpi.round() as i64).clamp(1, 2400) as u32;
+                dpi_explicit = true;
             }
         } else if res_id == 1039 && res_size > 0 {
             let icc = r.read_bytes(res_size as usize)?;
@@ -392,6 +626,11 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     let layer_mask_section_len = u64::from(r.read_u32_be()?);
     let image_data_offset = r.pos.saturating_add(layer_mask_section_len);
     if layer_mask_section_len == 0 || image_data_offset > r.len {
+        let reason = if layer_mask_section_len == 0 {
+            None
+        } else {
+            Some("图层区长度超出文件范围")
+        };
         return decode_composite_fallback(
             r,
             image_data_offset.min(r.len),
@@ -402,6 +641,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             color_mode,
             color_space,
             dpi,
+            dpi_explicit,
+            false,
+            reason,
             fallback_name,
         );
     }
@@ -418,12 +660,20 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             color_mode,
             color_space,
             dpi,
+            dpi_explicit,
+            false,
+            None,
             fallback_name,
         );
     }
     let layer_info_len = u64::from(r.read_u32_be()?);
     let layer_info_end = r.pos + layer_info_len;
     if layer_info_len == 0 || layer_info_end > layer_mask_end || r.pos + 2 > layer_info_end {
+        let reason = if layer_info_len == 0 {
+            None
+        } else {
+            Some("图层信息区不完整")
+        };
         return decode_composite_fallback(
             r,
             layer_mask_end,
@@ -434,17 +684,24 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             color_mode,
             color_space,
             dpi,
+            dpi_explicit,
+            false,
+            reason,
             fallback_name,
         );
     }
 
     let raw_layer_count = r.read_i16_be()?;
+    // Per Adobe PSD spec: a negative layer count indicates that the first alpha channel in the
+    // merged Image Data section holds canvas transparency (and RGB is white-matted).
+    let has_merged_alpha = raw_layer_count < 0;
     let layer_count = usize::from(raw_layer_count.unsigned_abs());
-    if layer_count == 0
-        || layer_count > MAX_LAYERS
-        || depth != 8
-        || (color_mode != 1 && color_mode != 3)
-    {
+    if layer_count == 0 || layer_count > MAX_LAYERS {
+        let reason = if layer_count == 0 {
+            None
+        } else {
+            Some("图层数量超出上限")
+        };
         return decode_composite_fallback(
             r,
             layer_mask_end,
@@ -455,10 +712,14 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             color_mode,
             color_space,
             dpi,
+            dpi_explicit,
+            has_merged_alpha,
+            reason,
             fallback_name,
         );
     }
 
+    let mut stats = PsdImportStats::default();
     let mut records = Vec::with_capacity(layer_count);
     for i in 0..layer_count {
         if r.pos + 18 > layer_info_end {
@@ -472,6 +733,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 color_mode,
                 color_space,
                 dpi,
+                dpi_explicit,
+                has_merged_alpha,
+                Some("图层记录头不完整"),
                 fallback_name,
             );
         }
@@ -491,6 +755,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 color_mode,
                 color_space,
                 dpi,
+                dpi_explicit,
+                has_merged_alpha,
+                Some("图层通道表无效"),
                 fallback_name,
             );
         }
@@ -519,6 +786,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 color_mode,
                 color_space,
                 dpi,
+                dpi_explicit,
+                has_merged_alpha,
+                Some("图层混合签名无效"),
                 fallback_name,
             );
         }
@@ -541,11 +811,16 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 color_mode,
                 color_space,
                 dpi,
+                dpi_explicit,
+                has_merged_alpha,
+                Some("图层扩展信息区损坏"),
                 fallback_name,
             );
         }
 
-        // 1. Layer mask / adjustment layer data
+        // 1. Layer mask / adjustment layer data.
+        // Note: Photoshop always stores `(m_top, m_left, m_bottom, m_right)` in document space;
+        // `mask_flags & 1` (`positionRelativeToLayer`) only controls UI layer-mask linking.
         let mut mask_rect = None;
         if r.pos + 4 <= extra_end {
             let mask_len = u64::from(r.read_u32_be()?);
@@ -598,6 +873,14 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
 
         // 4. Additional Layer Information blocks
         let mut section_divider = None;
+        let mut lsct_blend_key: Option<String> = None;
+        let mut has_text = false;
+        let mut has_smart_object = false;
+        let mut has_fill = false;
+        let mut has_adjustment = false;
+        let mut has_style = false;
+        let mut has_vector_mask = false;
+
         while r.pos + 12 <= extra_end {
             let block_sig = r.read_ascii(4)?;
             if block_sig != "8BIM" && block_sig != "8B64" {
@@ -631,6 +914,26 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 }
             } else if (key == "lsct" || key == "lsdk") && block_len >= 4 {
                 section_divider = Some(r.read_u32_be()?);
+                // Per Adobe PSD spec, when length >= 12, bytes [4..12] hold "8BIM" + group blend mode key
+                // (e.g. "pass" for Pass Through, "norm", "mul ", etc.).
+                if block_len >= 12 {
+                    let sub_sig = r.read_ascii(4)?;
+                    if sub_sig == "8BIM" {
+                        lsct_blend_key = Some(r.read_ascii(4)?);
+                    }
+                }
+            } else if key == "TySh" || key == "tySh" {
+                has_text = true;
+            } else if key == "SoLd" || key == "PlLd" {
+                has_smart_object = true;
+            } else if key == "SoCo" || key == "GdFl" || key == "PtFl" {
+                has_fill = true;
+            } else if key == "lfx2" || key == "lrFX" {
+                has_style = true;
+            } else if key == "vmsk" || key == "vsms" {
+                has_vector_mask = true;
+            } else if is_psd_adjustment_key(&key) {
+                has_adjustment = true;
             }
 
             let even_end = block_start + ((block_len + 1) & !1);
@@ -655,13 +958,58 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
         }
         r.seek(extra_end)?;
 
+        let is_group_end = section_divider == Some(3);
+        let is_group_start = matches!(section_divider, Some(1 | 2));
+        if !is_group_end {
+            if has_text {
+                stats.text_layers += 1;
+            }
+            if has_smart_object {
+                stats.smart_objects += 1;
+            }
+            if has_fill {
+                stats.fill_layers += 1;
+            }
+            if has_adjustment {
+                stats.adjustment_layers += 1;
+            }
+            if has_style {
+                stats.layer_styles += 1;
+            }
+            if has_vector_mask {
+                stats.vector_masks += 1;
+            }
+        }
+
+        let (blend, pass_through) = if is_group_end {
+            (BlendMode::Normal, false)
+        } else if is_group_start {
+            let effective_key = lsct_blend_key.as_deref().unwrap_or(blend_key.as_str());
+            if effective_key == "pass" {
+                (BlendMode::Normal, true)
+            } else {
+                let (mapped, known) = map_blend_checked(effective_key);
+                if !known {
+                    stats.record_unknown_blend(effective_key);
+                }
+                (mapped, false)
+            }
+        } else {
+            let (mapped, known) = map_blend_checked(&blend_key);
+            if !known {
+                stats.record_unknown_blend(&blend_key);
+            }
+            (mapped, false)
+        };
+
         records.push(LayerRecord {
             top,
             left,
             bottom,
             right,
             channels,
-            blend: map_blend(&blend_key),
+            blend,
+            pass_through,
             opacity: f32::from(op_byte) / 255.0,
             clipped: clip_byte != 0,
             alpha_lock: (flags & 1) != 0,
@@ -673,6 +1021,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     }
 
     // Validate all channel compressions before decoding any pixels.
+    // Supported: 0 = Raw, 1 = PackBits RLE, 2 = ZIP, 3 = ZIP with horizontal prediction.
     for rec in &mut records {
         let rec_w = rec.width();
         let rec_h = rec.height();
@@ -692,7 +1041,8 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                     return Err(IoError::Format("PSD 图层通道缺少压缩信息。".into()));
                 }
                 let compression = r.read_u16_be()?;
-                if compression > 1 {
+                if compression > 3 {
+                    let msg = format!("图层使用了不支持的压缩格式 ({compression})");
                     return decode_composite_fallback(
                         r,
                         layer_mask_end,
@@ -703,6 +1053,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                         color_mode,
                         color_space,
                         dpi,
+                        dpi_explicit,
+                        has_merged_alpha,
+                        Some(&msg),
                         fallback_name,
                     );
                 }
@@ -714,7 +1067,13 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     }
 
     if let Some(doc) = build_painting(r, width, height, color_space, dpi, &records)? {
-        return Ok(doc);
+        return Ok(ImportOutcome {
+            document: doc,
+            report: ImportReport {
+                warnings: stats.into_warnings(),
+                dpi_explicit,
+            },
+        });
     }
 
     decode_composite_fallback(
@@ -727,6 +1086,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
         color_mode,
         color_space,
         dpi,
+        dpi_explicit,
+        has_merged_alpha,
+        Some("图层组层级结构无效"),
         fallback_name,
     )
 }
@@ -758,51 +1120,67 @@ fn channel_planes<R: Read + Seek>(
         let end = start + (payload as u64);
         let retain = (-2..=2).contains(&ch.id) && (ch.id != -2 || mask.is_some());
 
-        let storage = if ch.compression == 0 {
-            if width > payload / height {
-                return Err(IoError::Format("PSD 原始图层通道数据不足。".into()));
+        let storage = match ch.compression {
+            0 => {
+                if width > payload / height {
+                    return Err(IoError::Format("PSD 原始图层通道数据不足。".into()));
+                }
+                let padded = (width % 2 != 0)
+                    && (payload / height == width + 1)
+                    && (payload % height == 0);
+                ChannelStorage::Raw {
+                    start,
+                    row_bytes: (if padded { width + 1 } else { width }) as u64,
+                }
             }
-            let padded = (width % 2 != 0) && (payload / height == width + 1) && (payload % height == 0);
-            ChannelStorage::Raw {
-                start,
-                row_bytes: (if padded { width + 1 } else { width }) as u64,
-            }
-        } else {
-            if height > payload / 2 {
-                return Err(IoError::Format("PSD 图层缺少 RLE 行索引。".into()));
-            }
-            let table_bytes = (height as usize) * 2;
-            table_buf.resize(table_bytes, 0);
-            reader.seek(start)?;
-            reader.read_exact_into(&mut table_buf)?;
+            1 => {
+                if height > payload / 2 {
+                    return Err(IoError::Format("PSD 图层缺少 RLE 行索引。".into()));
+                }
+                let table_bytes = (height as usize) * 2;
+                table_buf.resize(table_bytes, 0);
+                reader.seek(start)?;
+                reader.read_exact_into(&mut table_buf)?;
 
-            let first = top.max(0);
-            let last = i64::from(canvas_height).min(top + height);
-            let mut offsets = Vec::new();
-            if retain && first < last {
-                offsets.reserve((last - first + 1) as usize);
-            }
-            let mut position = start + (height as u64) * 2;
-            for row in 0..(height as usize) {
-                let length = u64::from(u16::from_be_bytes([
-                    table_buf[row * 2],
-                    table_buf[row * 2 + 1],
-                ]));
-                if length > end - position {
-                    return Err(IoError::Format("PSD 图层的 RLE 行越界。".into()));
+                let first = top.max(0);
+                let last = i64::from(canvas_height).min(top + height);
+                let mut offsets = Vec::new();
+                if retain && first < last {
+                    offsets.reserve((last - first + 1) as usize);
                 }
-                let doc_y = top + (row as i64);
-                if retain && doc_y >= first && doc_y < last {
-                    offsets.push(position);
-                    if doc_y + 1 == last {
-                        offsets.push(position + length);
+                let mut position = start + (height as u64) * 2;
+                for row in 0..(height as usize) {
+                    let length = u64::from(u16::from_be_bytes([
+                        table_buf[row * 2],
+                        table_buf[row * 2 + 1],
+                    ]));
+                    if length > end - position {
+                        return Err(IoError::Format("PSD 图层的 RLE 行越界。".into()));
                     }
+                    let doc_y = top + (row as i64);
+                    if retain && doc_y >= first && doc_y < last {
+                        offsets.push(position);
+                        if doc_y + 1 == last {
+                            offsets.push(position + length);
+                        }
+                    }
+                    position += length;
                 }
-                position += length;
+                ChannelStorage::PackBits {
+                    first_row: first,
+                    offsets,
+                }
             }
-            ChannelStorage::PackBits {
-                first_row: first,
-                offsets,
+            2 | 3 => {
+                if !retain {
+                    continue;
+                }
+                ChannelStorage::Zip(ZipStream::new(start, end, width, height, ch.compression == 3)?)
+            }
+            other => {
+                return Err(IoError::Unsupported(format!(
+                    "不支持的 PSD 图层通道压缩格式: {other}。"
+                )));
             }
         };
 
@@ -836,10 +1214,11 @@ fn build_painting<R: Read + Seek>(
     let mut row_scratch = Vec::new();
 
     for record in records {
-        let planes = channel_planes(record, reader, height)?;
+        let mut planes = channel_planes(record, reader, height)?;
+        let mut mask_plane = planes.remove(&-2);
         let mask = decode_mask_plane(
             record,
-            planes.get(&-2),
+            mask_plane.as_mut(),
             reader,
             width,
             height,
@@ -860,6 +1239,7 @@ fn build_painting<R: Read + Seek>(
                 info.clipped = record.clipped;
                 info.opacity = record.opacity.clamp(0.0, 1.0);
                 info.blend = record.blend;
+                info.pass_through = record.pass_through;
                 info.children = children;
                 let id = info.id;
                 let mut layer = LayerData::new(info);
@@ -884,7 +1264,7 @@ fn build_painting<R: Read + Seek>(
 
         let tiles = decode_layer_tiles(
             record,
-            &planes,
+            &mut planes,
             reader,
             width,
             height,
@@ -922,7 +1302,7 @@ fn build_painting<R: Read + Seek>(
 
 fn decode_mask_plane<R: Read + Seek>(
     record: &LayerRecord,
-    channel: Option<&ChannelPlane>,
+    channel: Option<&mut ChannelPlane>,
     reader: &mut StreamReader<R>,
     canvas_w: u32,
     canvas_h: u32,
@@ -990,7 +1370,7 @@ fn decode_mask_plane<R: Read + Seek>(
 
 fn decode_layer_tiles<R: Read + Seek>(
     record: &LayerRecord,
-    planes: &HashMap<i16, ChannelPlane>,
+    planes: &mut HashMap<i16, ChannelPlane>,
     reader: &mut StreamReader<R>,
     canvas_w: u32,
     canvas_h: u32,
@@ -1000,12 +1380,15 @@ fn decode_layer_tiles<R: Read + Seek>(
     let ix1 = i64::from(record.right).min(i64::from(canvas_w));
     let iy0 = i64::from(record.top).max(0);
     let iy1 = i64::from(record.bottom).min(i64::from(canvas_h));
-    let Some(first) = planes.get(&0) else {
+    let Some(mut first) = planes.remove(&0) else {
         return Ok(HashMap::new());
     };
     if ix0 >= ix1 || iy0 >= iy1 {
         return Ok(HashMap::new());
     }
+    let mut green_plane = planes.remove(&1);
+    let mut blue_plane = planes.remove(&2);
+    let mut alpha_plane = planes.remove(&-1);
 
     let ts = i64::from(TILE_SIDE);
     let tx0 = ix0 / ts;
@@ -1021,7 +1404,7 @@ fn decode_layer_tiles<R: Read + Seek>(
         let y0 = iy0.max(ty * ts);
         let y1 = iy1.min((ty + 1) * ts);
         let red = first.stripe(reader, ix0, ix1, y0, y1, 0, row_scratch)?;
-        let (green_opt, blue_opt) = match (planes.get(&1), planes.get(&2)) {
+        let (green_opt, blue_opt) = match (&mut green_plane, &mut blue_plane) {
             (Some(g), Some(b)) => (
                 Some(g.stripe(reader, ix0, ix1, y0, y1, 0, row_scratch)?),
                 Some(b.stripe(reader, ix0, ix1, y0, y1, 0, row_scratch)?),
@@ -1030,7 +1413,7 @@ fn decode_layer_tiles<R: Read + Seek>(
         };
         let green: &[u8] = green_opt.as_deref().unwrap_or(&red);
         let blue: &[u8] = blue_opt.as_deref().unwrap_or(&red);
-        let alpha = match planes.get(&-1) {
+        let alpha = match &mut alpha_plane {
             Some(a) => Some(a.stripe(reader, ix0, ix1, y0, y1, 0, row_scratch)?),
             None => None,
         };
@@ -1087,8 +1470,11 @@ fn decode_composite_fallback<R: Read + Seek>(
     color_mode: u16,
     color_space: CanvasColorSpace,
     dpi: u32,
+    dpi_explicit: bool,
+    has_merged_alpha: bool,
+    fallback_reason: Option<&str>,
     layer_name: &str,
-) -> IoResult<PaintingDocument> {
+) -> IoResult<ImportOutcome> {
     if depth != 8 || (color_mode != 1 && color_mode != 3) {
         return Err(IoError::Unsupported(format!(
             "仅支持 8 位 RGB 或灰度 PSD（当前 depth={depth}, colorMode={color_mode}）。"
@@ -1162,44 +1548,68 @@ fn decode_composite_fallback<R: Read + Seek>(
         }
     }
 
+    let mut warnings = Vec::new();
+    if let Some(reason) = fallback_reason {
+        warnings.push(ImportWarning::PsdFlattenedFallback {
+            reason: reason.to_string(),
+        });
+    }
+
     if color_mode == 1 {
-        if let Some(gray) = planes.first() {
+        let mut iter = planes.into_iter();
+        if let Some(mut gray) = iter.next() {
+            let mut alpha = if has_merged_alpha { iter.next() } else { None };
             let mut row_scratch = Vec::new();
-            let alpha_idx = if plane_count >= 2 { Some(1usize) } else { None };
-            return build_composite_doc(
+            let doc = build_composite_doc(
                 r,
                 width,
                 height,
                 color_space,
                 dpi,
                 layer_name,
-                gray,
-                gray,
-                gray,
-                alpha_idx.and_then(|i| planes.get(i)),
+                &mut gray,
+                None,
+                None,
+                alpha.as_mut(),
                 &mut row_scratch,
-            );
+            )?;
+            return Ok(ImportOutcome {
+                document: doc,
+                report: ImportReport {
+                    warnings,
+                    dpi_explicit,
+                },
+            });
         }
     } else if planes.len() >= 3 {
+        let mut iter = planes.into_iter();
+        let mut red = iter.next().unwrap();
+        let mut green = iter.next().unwrap();
+        let mut blue = iter.next().unwrap();
+        // Per Adobe PSD spec, only treat channel 3 as transparency when `raw_layer_count < 0`;
+        // otherwise extra channels are saved selections / spot channels.
+        let mut alpha = if has_merged_alpha { iter.next() } else { None };
         let mut row_scratch = Vec::new();
-        let alpha_plane = if planes.len() >= 4 {
-            Some(&planes[3])
-        } else {
-            None
-        };
-        return build_composite_doc(
+        let doc = build_composite_doc(
             r,
             width,
             height,
             color_space,
             dpi,
             layer_name,
-            &planes[0],
-            &planes[1],
-            &planes[2],
-            alpha_plane,
+            &mut red,
+            Some(&mut green),
+            Some(&mut blue),
+            alpha.as_mut(),
             &mut row_scratch,
-        );
+        )?;
+        return Ok(ImportOutcome {
+            document: doc,
+            report: ImportReport {
+                warnings,
+                dpi_explicit,
+            },
+        });
     }
 
     Err(IoError::Format("PSD 合成图像通道数量无效。".into()))
@@ -1213,10 +1623,10 @@ fn build_composite_doc<R: Read + Seek>(
     color_space: CanvasColorSpace,
     dpi: u32,
     layer_name: &str,
-    red_p: &ChannelPlane,
-    green_p: &ChannelPlane,
-    blue_p: &ChannelPlane,
-    alpha_p: Option<&ChannelPlane>,
+    red_p: &mut ChannelPlane,
+    mut green_p: Option<&mut ChannelPlane>,
+    mut blue_p: Option<&mut ChannelPlane>,
+    mut alpha_p: Option<&mut ChannelPlane>,
     row_scratch: &mut Vec<u8>,
 ) -> IoResult<PaintingDocument> {
     let mut doc = PaintingDocument::blank(width, height, false, color_space, dpi)?;
@@ -1231,22 +1641,21 @@ fn build_composite_doc<R: Read + Seek>(
     let w = i64::from(width);
     let h = i64::from(height);
     let mut tile_buf = vec![0u8; TILE_BYTES];
+    let has_alpha = alpha_p.is_some();
 
     for ty in 0..rows {
         let y0 = i64::from(ty) * ts;
         let y1 = h.min((i64::from(ty) + 1) * ts);
         let r_buf = red_p.stripe(reader, 0, w, y0, y1, 0, row_scratch)?;
-        let g_buf = if std::ptr::eq(green_p, red_p) {
-            None
-        } else {
-            Some(green_p.stripe(reader, 0, w, y0, y1, 0, row_scratch)?)
+        let g_buf = match green_p.as_deref_mut() {
+            Some(gp) => Some(gp.stripe(reader, 0, w, y0, y1, 0, row_scratch)?),
+            None => None,
         };
-        let b_buf = if std::ptr::eq(blue_p, red_p) {
-            None
-        } else {
-            Some(blue_p.stripe(reader, 0, w, y0, y1, 0, row_scratch)?)
+        let b_buf = match blue_p.as_deref_mut() {
+            Some(bp) => Some(bp.stripe(reader, 0, w, y0, y1, 0, row_scratch)?),
+            None => None,
         };
-        let a_buf = match alpha_p {
+        let a_buf = match alpha_p.as_deref_mut() {
             Some(ap) => Some(ap.stripe(reader, 0, w, y0, y1, 255, row_scratch)?),
             None => None,
         };
@@ -1270,10 +1679,24 @@ fn build_composite_doc<R: Read + Seek>(
                     }
                     has_visible = true;
                     let dst_idx = (t_row + ((x - x0) as usize)) * 4;
-                    tile_buf[dst_idx] = ((u32::from(r_buf[s_idx]) * a + 127) / 255) as u8;
-                    tile_buf[dst_idx + 1] = ((u32::from(g_slice[s_idx]) * a + 127) / 255) as u8;
-                    tile_buf[dst_idx + 2] = ((u32::from(b_slice[s_idx]) * a + 127) / 255) as u8;
-                    tile_buf[dst_idx + 3] = a as u8;
+                    if has_alpha && a < 255 {
+                        // Photoshop stores white-matted RGB in the merged composite when
+                        // `raw_layer_count < 0`: `C_matted = C_premul + (255 - a)`.
+                        // Un-matting directly yields halo-free premultiplied RGB.
+                        let white = 255u32 - a;
+                        tile_buf[dst_idx] =
+                            u32::from(r_buf[s_idx]).saturating_sub(white).min(a) as u8;
+                        tile_buf[dst_idx + 1] =
+                            u32::from(g_slice[s_idx]).saturating_sub(white).min(a) as u8;
+                        tile_buf[dst_idx + 2] =
+                            u32::from(b_slice[s_idx]).saturating_sub(white).min(a) as u8;
+                        tile_buf[dst_idx + 3] = a as u8;
+                    } else {
+                        tile_buf[dst_idx] = r_buf[s_idx];
+                        tile_buf[dst_idx + 1] = g_slice[s_idx];
+                        tile_buf[dst_idx + 2] = b_slice[s_idx];
+                        tile_buf[dst_idx + 3] = a as u8;
+                    }
                 }
             }
 
@@ -1332,21 +1755,21 @@ fn choose_active_layer(
         .or_else(|| layers.keys().next().copied())
 }
 
-fn map_blend(key: &str) -> BlendMode {
+fn map_blend_checked(key: &str) -> (BlendMode, bool) {
     match key {
-        "norm" => BlendMode::Normal,
-        "mul " => BlendMode::Multiply,
-        "scrn" => BlendMode::Screen,
-        "over" => BlendMode::Overlay,
-        "sLit" => BlendMode::SoftLight,
-        "hLit" => BlendMode::HardLight,
-        "dark" => BlendMode::Darken,
-        "lite" => BlendMode::Lighten,
-        "div " => BlendMode::Dodge,
-        "idiv" => BlendMode::Burn,
-        "diff" => BlendMode::Difference,
-        "smud" => BlendMode::Exclusion,
-        "lddg" => BlendMode::Add,
-        _ => BlendMode::Normal,
+        "norm" => (BlendMode::Normal, true),
+        "mul " => (BlendMode::Multiply, true),
+        "scrn" => (BlendMode::Screen, true),
+        "over" => (BlendMode::Overlay, true),
+        "sLit" => (BlendMode::SoftLight, true),
+        "hLit" => (BlendMode::HardLight, true),
+        "dark" => (BlendMode::Darken, true),
+        "lite" => (BlendMode::Lighten, true),
+        "div " => (BlendMode::Dodge, true),
+        "idiv" => (BlendMode::Burn, true),
+        "diff" => (BlendMode::Difference, true),
+        "smud" => (BlendMode::Exclusion, true),
+        "lddg" => (BlendMode::Add, true),
+        _ => (BlendMode::Normal, false),
     }
 }

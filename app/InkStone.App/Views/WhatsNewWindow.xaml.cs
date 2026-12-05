@@ -31,6 +31,7 @@ public sealed partial class WhatsNewWindow : Window
 {
     private readonly WhatsNewSystemMonitor _systemMonitor;
     private readonly IShortcutDisplayProvider? _shortcutDisplayProvider;
+    private readonly WhatsNewState? _state;
     private readonly string? _assetBaseDirectory;
     private readonly Button[] _chapterRows;
     private readonly Border[] _chapterIndicators;
@@ -68,10 +69,12 @@ public sealed partial class WhatsNewWindow : Window
         ElementTheme requestedTheme,
         IShortcutDisplayProvider? shortcutDisplayProvider,
         Action? onOpenShortcutSettings,
-        string? assetBaseDirectory = null)
+        string? assetBaseDirectory = null,
+        WhatsNewState? state = null)
     {
         InitializeComponent();
 
+        _state = state;
         _shortcutDisplayProvider = shortcutDisplayProvider;
         _onOpenShortcutSettings = onOpenShortcutSettings;
         _assetBaseDirectory = assetBaseDirectory;
@@ -87,8 +90,10 @@ public sealed partial class WhatsNewWindow : Window
 
         Title = WhatsNewContent.WindowTitle;
         VersionBadgeText.Text = WhatsNewState.VersionBadgeText;
+        AutomationProperties.SetName(VersionBadgeText, $"版本 {WhatsNewState.CurrentVersion}");
         FooterHintText.Text = WhatsNewContent.FooterHint;
         PrimaryCtaButton.Content = WhatsNewContent.PrimaryCtaTitle;
+        SyncAutoPresentCheckBox();
 
         RootGrid.RequestedTheme = requestedTheme;
         PopulateStaticChapterLabels();
@@ -129,6 +134,7 @@ public sealed partial class WhatsNewWindow : Window
 
         PositionOnAnchor(anchorWindow);
         ApplySystemPreferences();
+        SyncAutoPresentCheckBox();
         SelectChapter(0, animate: false);
     }
 
@@ -150,6 +156,7 @@ public sealed partial class WhatsNewWindow : Window
             PositionOnAnchor(anchorWindow);
         }
         ApplySystemPreferences();
+        SyncAutoPresentCheckBox();
         SelectChapter(0, animate: false);
     }
 
@@ -714,6 +721,46 @@ public sealed partial class WhatsNewWindow : Window
     private void PagerNext_Click(object sender, RoutedEventArgs e) => SelectChapter(_navigator.SelectedIndex + 1);
 
     private void PrimaryCta_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void SyncAutoPresentCheckBox()
+    {
+        AutoPresentErrorText.Visibility = Visibility.Collapsed;
+        AutoPresentErrorText.Text = string.Empty;
+        if (_state == null)
+        {
+            AutoPresentDisabledCheckBox.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        AutoPresentDisabledCheckBox.Visibility = Visibility.Visible;
+        AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
+    }
+
+    private void AutoPresentDisabledCheckBox_Click(object sender, RoutedEventArgs e)
+    {
+        if (_closed || _state == null) return;
+
+        bool disabled = AutoPresentDisabledCheckBox.IsChecked == true;
+        if (_state.TrySetAutoPresentDisabled(disabled, out string? error))
+        {
+            AutoPresentErrorText.Visibility = Visibility.Collapsed;
+            AutoPresentErrorText.Text = string.Empty;
+            return;
+        }
+
+        AutoPresentErrorText.Text = string.IsNullOrWhiteSpace(error)
+            ? "无法保存新特性显示偏好。"
+            : error;
+        AutoPresentErrorText.Visibility = Visibility.Visible;
+
+        // Defer checkbox revert outside Click handling so WinUI's ToggleButton state machine
+        // never re-enters an endless toggle loop when storage remains unwritable.
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_closed || _state == null) return;
+            AutoPresentDisabledCheckBox.IsChecked = _state.AutoPresentDisabled;
+        });
+    }
 
     private void ChapterAction_Click(object sender, RoutedEventArgs e)
     {

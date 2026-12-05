@@ -20,7 +20,6 @@ using Windows.Graphics;
 using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI.ViewManagement;
-using WinRT.Interop;
 
 namespace InkStone.App.Views;
 
@@ -502,9 +501,8 @@ public sealed partial class ShortcutManagerWindow : Window
         try
         {
             var picker = new FileSavePicker { SuggestedFileName = $"inkstone-shortcuts-{ViewModel.ActivePreset.WireId()}" };
-            InitializeWithWindow.Initialize(picker, _hwnd);
             picker.FileTypeChoices.Add("砚绘快捷键方案 (.json)", [".json"]);
-            var file = await picker.PickSaveFileAsync();
+            var file = await ModalPickerHost.PickSaveFileAsync(picker, fallback: this);
             if (file is null || _closed) return;
 
             string json = ViewModel.Store.ExportJson();
@@ -523,9 +521,8 @@ public sealed partial class ShortcutManagerWindow : Window
         try
         {
             var picker = new FileOpenPicker();
-            InitializeWithWindow.Initialize(picker, _hwnd);
             picker.FileTypeFilter.Add(".json");
-            var file = await picker.PickSingleFileAsync();
+            var file = await ModalPickerHost.PickSingleFileAsync(picker, fallback: this);
             if (file is null || _closed) return;
 
             string json = await File.ReadAllTextAsync(file.Path);

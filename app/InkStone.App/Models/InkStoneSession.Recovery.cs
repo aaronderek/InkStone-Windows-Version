@@ -56,10 +56,7 @@ public sealed unsafe partial class InkStoneSession
 
     private static void DeleteCheckpoint(string? path)
     {
-        if (path == null) return;
-        try { File.Delete(path); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        RecoveryCatalog.DeleteCheckpointFiles(path);
     }
 
     private void ForgetCheckpoint()
@@ -98,12 +95,14 @@ public sealed unsafe partial class InkStoneSession
         SetRecoverySource(eng => WithGalleryIndex(() =>
             InkStoneNative.inkstone_library_open_project(_library, eng, InkUuid.FromGuid(projectId)), InkStatus.ErrInvalidState));
 
-    internal void CaptureCheckpoint()
+    internal void CaptureCheckpoint(RecoveryCheckpointMetadata? metadata = null)
     {
-        string path = Path.Combine(GalleryVault.DefaultDataRoot, "Library", "Recovery", $"{Guid.NewGuid():N}.inkstone");
+        string path = Path.Combine(RecoveryCatalog.DefaultRecoveryDirectory, $"{Guid.NewGuid():N}.inkstone");
         nint snapshot;
         ulong revision;
         long generation;
+        int docWidth = metadata?.Width ?? 0;
+        int docHeight = metadata?.Height ?? 0;
         lock (_sync)
         {
             if (_disposed || _recovering || _engine == 0) return;
@@ -111,11 +110,37 @@ public sealed unsafe partial class InkStoneSession
             InkStatus status = InkStoneNative.inkstone_doc_capture_recovery(_engine, _checkpointRevision, out snapshot, out revision);
             if (status != InkStatus.Ok) { ReportCheckpointFailure(); return; }
             if (snapshot == 0) return;
+            if ((docWidth <= 0 || docHeight <= 0) &&
+                InkStoneNative.inkstone_doc_get_info(_engine, out var info) == InkStatus.Ok)
+            {
+                docWidth = (int)info.Width;
+                docHeight = (int)info.Height;
+            }
         }
 
         // The native snapshot owns only CPU data. Save in the background even if the
         // user opens another painting or the old GPU disappears during compression.
         bool written = InkStoneNative.inkstone_doc_write_recovery(snapshot, path) == InkStatus.Ok;
+        if (written && metadata != null)
+        {
+            try
+            {
+                RecoveryCatalog.WriteMetadataAtomic(path, metadata with
+                {
+                    Width = docWidth,
+                    Height = docHeight,
+                    SavedAtUtc = DateTimeOffset.UtcNow,
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (metadata.WasLocked)
+                {
+                    // Fail closed: never retain a locked project's checkpoint without its WasLocked sidecar.
+                    written = false;
+                }
+            }
+        }
         lock (_sync)
         {
             if (_disposed || generation != _documentGeneration || !written)
@@ -128,6 +153,38 @@ public sealed unsafe partial class InkStoneSession
             _checkpointPath = path;
             _checkpointRevision = revision;
             _captureFailed = false;
+        }
+    }
+
+    internal InkStatus RestoreStartupCheckpoint(string checkpointPath, Guid? libraryProjectId, string? originalFilePath)
+    {
+        lock (_sync)
+        {
+            if (_disposed || _engine == 0) return InkStatus.ErrInvalidState;
+            InkStatus st = InkStoneNative.inkstone_doc_restore_recovery(_engine, checkpointPath);
+            LastError = st == InkStatus.Ok ? null : InkStoneNative.GetLastError();
+            if (st == InkStatus.Ok)
+            {
+                _explicitlyDiscarded = false;
+                if (!string.Equals(_checkpointPath, checkpointPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    DeleteCheckpoint(_checkpointPath);
+                }
+                _documentGeneration++;
+                _checkpointPath = checkpointPath;
+                _checkpointRevision = InkStoneNative.inkstone_doc_get_info(_engine, out var restored) == InkStatus.Ok
+                    ? restored.Revision
+                    : 0;
+                _captureFailed = false;
+                _restoreSource = libraryProjectId is { } pid
+                    ? (eng => WithGalleryIndex(() =>
+                        InkStoneNative.inkstone_library_open_project(_library, eng, InkUuid.FromGuid(pid)), InkStatus.ErrInvalidState))
+                    : !string.IsNullOrWhiteSpace(originalFilePath)
+                        ? (eng => InkStoneNative.inkstone_doc_open(eng, originalFilePath))
+                        : (eng => InkStoneNative.inkstone_doc_restore_recovery(eng, checkpointPath));
+            }
+            DrainNotificationsLocked();
+            return st;
         }
     }
 

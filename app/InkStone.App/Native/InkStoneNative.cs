@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace InkStone.App.Native;
 
 /// <summary>
-/// Flat C99 P/Invoke bindings matching core/crates/inkstone-ffi/include/inkstone_core.h (ABI v1).
+/// Flat C99 P/Invoke bindings matching core/crates/inkstone-ffi/include/inkstone_core.h (ABI v4).
 /// </summary>
 public static unsafe partial class InkStoneNative
 {
@@ -419,6 +419,9 @@ public static unsafe partial class InkStoneNative
 
     [LibraryImport(DllName)]
     public static partial InkStatus inkstone_selection_invert(nint engine);
+
+    [LibraryImport(DllName)]
+    public static partial InkStatus inkstone_selection_refine(nint engine, int expand, float feather);
 
     [LibraryImport(DllName)]
     public static partial InkStatus inkstone_selection_from_layer_alpha(nint engine, InkUuid layerId, InkMaskOp op);

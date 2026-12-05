@@ -14,14 +14,14 @@
         <x:Double x:Key="ContentDialogMinWidth">680</x:Double>
     </ContentDialog.Resources>
 
-    <Grid Width="696" Height="480" ColumnSpacing="16">
+    <Grid x:Name="RootDialogGrid" Width="696" Height="480" ColumnSpacing="16">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="264" />
+            <ColumnDefinition x:Name="PresetsColumn" Width="*" />
+            <ColumnDefinition x:Name="InspectorColumn" Width="264" />
         </Grid.ColumnDefinitions>
 
         <!-- Left: Preset Artboards -->
-        <Grid Grid.Column="0" RowSpacing="8">
+        <Grid x:Name="PresetsPane" Grid.Column="0" RowSpacing="8">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -82,6 +82,14 @@
         <!-- Right: Canvas Properties Inspector -->
         <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
             <StackPanel Spacing="12">
+                <TextBlock
+                    x:Name="EditModeHeaderSubtitle"
+                    Visibility="Collapsed"
+                    Text="查看当前画布规格并修改作品标题"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Foreground="{ThemeResource InspectorSecondaryTextBrush}"
+                    TextWrapping="Wrap" />
+
                 <!-- Orientation -->
                 <StackPanel Spacing="6">
                     <TextBlock Text="方向" Style="{StaticResource BodyStrongTextBlockStyle}" />

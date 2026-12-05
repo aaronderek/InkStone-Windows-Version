@@ -11,7 +11,8 @@ param(
     [switch]$VerifyOnly,
     [switch]$BenchOnly,
     [switch]$AuditOnly,
-    [switch]$SkipBench
+    [switch]$SkipBench,
+    [switch]$SkipAppBuild
 )
 
 Set-StrictMode -Version Latest
@@ -77,48 +78,33 @@ Write-Host "InkStone Windows Test & Benchmark Suite ($Configuration)" -Foregroun
 Write-Host "  RepoRoot : $RepoRoot"
 Write-Host "  DXC      : $dxcPath"
 
-$cargoFlags = @('--manifest-path', $CoreManifest)
+$cargoFlags = @('--locked', '--manifest-path', $CoreManifest)
 if ($Configuration -eq 'Release') {
     $cargoFlags += '--release'
 }
 
 if (-not $BenchOnly -and -not $AuditOnly) {
-    # Only the mode coordinator may depend on both concrete input receivers.
-    $appDir = Join-Path $RepoRoot 'app/InkStone.App'
-    $receivers = @{
-        WinUiPenInput = @('Controls/Input/WinUiPenInput.cs')
-        NativePenSurface = @('Controls/Input/NativePenSurface.cs', 'Controls/Input/NativePenSurface.Touch.cs')
+    & (Join-Path $PSScriptRoot 'check-governance.ps1')
+    if ($LASTEXITCODE -ne 0) {
+        throw "Engineering governance checks failed with exit code $LASTEXITCODE."
     }
-    $sourceFiles = @(
-        Get-ChildItem -LiteralPath $appDir -File -Filter '*.cs'
-        Get-ChildItem -LiteralPath $appDir -Directory -Exclude bin,obj | ForEach-Object {
-            Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter '*.cs'
-        }
-    )
-    foreach ($file in $sourceFiles) {
-        $relative = [IO.Path]::GetRelativePath($appDir, $file.FullName).Replace('\', '/')
-        if ($relative -eq 'Controls/CanvasControl.PenInput.cs') { continue }
-        $source = Get-Content -Raw -LiteralPath $file.FullName
-        foreach ($receiver in $receivers.Keys) {
-            if ($relative -notin $receivers[$receiver] -and $source -match "\b$receiver\b") {
-                throw "$relative depends on $receiver outside its input boundary."
-            }
-        }
-        if ($relative -notlike 'Controls/Input/*' -and $relative -notlike '*.NativePen.cs' -and
-            $source -match '\bNativeUiPen(?:Surface|Actions|Bindings)\b') {
-            throw "$relative depends on the native UI pen receiver outside compatibility code."
-        }
-        if ($relative -like 'Controls/Input/NativeUiPen*.cs' -and
-            $source -match '\b(?:CanvasControl|ColorWheelControl|GradientRampControl|LayersPanel|BrushStudioPanel|ColorStudioPanel|GradientPanel|StudioView|FloatingPanelWindow)\b') {
-            throw "$relative depends on an application view or control instead of NativeUiPenBindings."
-        }
-    }
-    Write-Host 'PASS: canvas pen receivers and native UI pen bindings are isolated.'
+
     Invoke-Checked -FilePath 'cargo' -ArgumentList (@('test') + $cargoFlags + @('--workspace'))
 
     $testsProj = Join-Path $RepoRoot 'app\InkStone.Tests\InkStone.Tests.csproj'
-    if (Test-Path -LiteralPath $testsProj) {
+    $appProj = Join-Path $RepoRoot 'app\InkStone.App\InkStone.App.csproj'
+    if ((Test-Path -LiteralPath $testsProj) -or (-not $SkipAppBuild -and (Test-Path -LiteralPath $appProj))) {
         Invoke-Checked -FilePath 'cargo' -ArgumentList (@('build') + $cargoFlags + @('-p', 'inkstone-ffi'))
+    }
+    if (-not $SkipAppBuild -and (Test-Path -LiteralPath $appProj)) {
+        Invoke-Checked -FilePath 'dotnet' -ArgumentList @(
+            'build', $appProj,
+            '-c', $Configuration,
+            '-p:Platform=x64',
+            '--verbosity', 'minimal'
+        )
+    }
+    if (Test-Path -LiteralPath $testsProj) {
         Invoke-Checked -FilePath 'dotnet' -ArgumentList @(
             'test', $testsProj,
             '-c', $Configuration,

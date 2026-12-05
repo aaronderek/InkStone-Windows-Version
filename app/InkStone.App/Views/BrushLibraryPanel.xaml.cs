@@ -317,7 +317,7 @@ public sealed partial class BrushLibraryPanel : UserControl
             if (_viewModel == null) return;
             if (row.Depth == 0)
             {
-                if (!_viewModel.ExpandedBrushGroups.Add(row.Group)) _viewModel.ExpandedBrushGroups.Remove(row.Group);
+                _viewModel.ToggleBrushGroupExpanded(row.Group);
             }
             else if (!_expandedFolders.Add(row.Path)) _expandedFolders.Remove(row.Path);
             RebuildList();
@@ -450,7 +450,7 @@ public sealed partial class BrushLibraryPanel : UserControl
         };
         if (await dlg.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(box.Text))
         {
-            _viewModel.ExpandedBrushGroups.Add(InkBrushPresetGroup.Custom);
+            _viewModel.EnsureBrushGroupExpanded(InkBrushPresetGroup.Custom);
             string? id = _viewModel.SaveCurrentBrushAsCustom(box.Text);
             if (!string.IsNullOrEmpty(id))
             {
@@ -516,7 +516,7 @@ public sealed partial class BrushLibraryPanel : UserControl
 
     private void RevealFolder(BrushPresetModel preset)
     {
-        _viewModel?.ExpandedBrushGroups.Add(preset.Group);
+        _viewModel?.EnsureBrushGroupExpanded(preset.Group);
         string path = "";
         foreach (var name in preset.Folder.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {

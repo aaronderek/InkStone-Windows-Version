@@ -66,24 +66,24 @@ public sealed class WhatsNewTests
             bool firstPresented = state.TryPresentIfNeeded(() => shownCount++);
             Assert.IsTrue(firstPresented);
             Assert.AreEqual(1, shownCount);
-            Assert.AreEqual("1.2.0", state.LastSeenVersion);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, state.LastSeenVersion);
             Assert.IsFalse(state.ShouldPresent());
 
             // 2. Subsequent launch reading same persisted file: must not re-present
             var relaunched = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
-            Assert.AreEqual("1.2.0", relaunched.LastSeenVersion);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, relaunched.LastSeenVersion);
             Assert.IsFalse(relaunched.ShouldPresent());
             Assert.IsFalse(relaunched.TryPresentIfNeeded(() => shownCount++));
             Assert.AreEqual(1, shownCount);
 
-            // 3. Upgrade from 1.1.5 -> 1.2.0: must trigger once and update persisted version
+            // 3. Upgrade from 1.1.5 -> CurrentVersion: must trigger once and update persisted version
             store.WriteLastSeenVersion("1.1.5");
             var upgraded = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
             Assert.AreEqual("1.1.5", upgraded.LastSeenVersion);
             Assert.IsTrue(upgraded.ShouldPresent());
             Assert.IsTrue(upgraded.TryPresentIfNeeded(() => shownCount++));
             Assert.AreEqual(2, shownCount);
-            Assert.AreEqual("1.2.0", upgraded.LastSeenVersion);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, upgraded.LastSeenVersion);
             Assert.IsFalse(upgraded.ShouldPresent());
 
             // 4. Corrupt JSON on disk degrades cleanly to null and self-heals on next mark
@@ -92,7 +92,7 @@ public sealed class WhatsNewTests
             Assert.IsNull(healed.LastSeenVersion);
             Assert.IsTrue(healed.ShouldPresent());
             Assert.IsTrue(healed.MarkSeen());
-            Assert.AreEqual("1.2.0", new FileWhatsNewStateStore(tempDir).ReadLastSeenVersion());
+            Assert.AreEqual(WhatsNewState.CurrentVersion, new FileWhatsNewStateStore(tempDir).ReadLastSeenVersion());
         }
         finally
         {
@@ -119,10 +119,10 @@ public sealed class WhatsNewTests
                 });
             });
 
-            Assert.AreEqual("1.2.0", observedOnDiskDuringShow);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, observedOnDiskDuringShow);
 
             var afterCrashLaunch = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
-            Assert.AreEqual("1.2.0", afterCrashLaunch.LastSeenVersion);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, afterCrashLaunch.LastSeenVersion);
             Assert.IsFalse(afterCrashLaunch.ShouldPresent(), "Crash while showing What's New must not nag on next launch.");
         }
         finally
@@ -205,7 +205,7 @@ public sealed class WhatsNewTests
     {
         var state = new WhatsNewState(new InMemoryWhatsNewStateStore());
         Assert.IsTrue(state.MarkSeen());
-        Assert.AreEqual("1.2.0", state.LastSeenVersion);
+        Assert.AreEqual(WhatsNewState.CurrentVersion, state.LastSeenVersion);
         Assert.AreEqual(WhatsNewState.VersionBadgeText, $"v{state.LastSeenVersion}");
         Assert.AreEqual(3, WhatsNewContent.Chapters.Count);
 
@@ -444,6 +444,165 @@ public sealed class WhatsNewTests
         }
 
         Assert.IsFalse(weakRef.IsAlive, "Unsubscribed What's New shortcut listener must be garbage-collectable with zero retained references.");
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_PersistsAcrossRelaunchAndUpgrade_AndPreservesLastSeenVersion()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(tempDir);
+            var state = new WhatsNewState(store);
+
+            Assert.IsFalse(state.AutoPresentDisabled);
+            Assert.IsTrue(state.ShouldAutoPresent());
+
+            Assert.IsTrue(state.MarkSeen("1.1.5"));
+            Assert.IsTrue(state.TrySetAutoPresentDisabled(true, out string? err));
+            Assert.IsNull(err);
+            Assert.IsTrue(state.AutoPresentDisabled);
+            Assert.IsFalse(state.ShouldPresent());
+            Assert.IsFalse(state.ShouldAutoPresent());
+            Assert.IsFalse(state.ShouldAutoPresent("9.9.9"));
+
+            int shown = 0;
+            Assert.IsFalse(state.TryPresentIfNeeded(() => shown++));
+            Assert.AreEqual(0, shown);
+
+            // Relaunch reads both fields intact.
+            var relaunched = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
+            Assert.AreEqual("1.1.5", relaunched.LastSeenVersion);
+            Assert.IsTrue(relaunched.AutoPresentDisabled);
+            Assert.IsFalse(relaunched.ShouldAutoPresent("9.9.9"));
+
+            // Updating LastSeenVersion via MarkSeen (e.g. --force-whats-new) must preserve AutoPresentDisabled.
+            Assert.IsTrue(relaunched.MarkSeen(WhatsNewState.CurrentVersion));
+            var afterForce = new WhatsNewState(new FileWhatsNewStateStore(tempDir));
+            Assert.AreEqual(WhatsNewState.CurrentVersion, afterForce.LastSeenVersion);
+            Assert.IsTrue(afterForce.AutoPresentDisabled);
+
+            // Turning opt-out off omits the flag from disk and preserves LastSeenVersion.
+            Assert.IsTrue(afterForce.TrySetAutoPresentDisabled(false, out string? clearErr));
+            Assert.IsNull(clearErr);
+            Assert.IsFalse(afterForce.AutoPresentDisabled);
+            Assert.AreEqual(WhatsNewState.CurrentVersion, afterForce.LastSeenVersion);
+            Assert.IsFalse(File.ReadAllText(store.FilePath).Contains(WhatsNewState.AutoPresentDisabledKeyName, StringComparison.Ordinal));
+            Assert.IsTrue(afterForce.ShouldAutoPresent("9.9.9"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void AutoPresentDisabled_CachesState_DoesNotWipeSiblingOnTransientReadFailure_AndRevertsOnWriteFailure()
+    {
+        var store = new CountingWhatsNewStateStore(initialVersion: WhatsNewState.CurrentVersion, autoPresentDisabled: false);
+        var state = new WhatsNewState(store);
+
+        Assert.AreEqual(1, store.ReadCount, "Constructor loads persisted snapshot once.");
+        _ = state.AutoPresentDisabled;
+        _ = state.AutoPresentDisabled;
+        _ = state.ShouldAutoPresent();
+        Assert.AreEqual(1, store.ReadCount, "Cached reads must not repeatedly hit disk.");
+
+        // Even if the backing store's read path starts returning empty/null transiently,
+        // TrySetAutoPresentDisabled writes the FULL cached snapshot and preserves LastSeenVersion!
+        store.SimulateEmptyRead = true;
+        Assert.IsTrue(state.TrySetAutoPresentDisabled(true, out string? err));
+        Assert.IsNull(err);
+        Assert.AreEqual(WhatsNewState.CurrentVersion, store.LastWrittenState!.LastSeenVersion);
+        Assert.IsTrue(store.LastWrittenState.AutoPresentDisabled);
+
+        // Likewise, MarkSeen writes the full snapshot preserving AutoPresentDisabled == true.
+        Assert.IsTrue(state.MarkSeen("2.0.0"));
+        Assert.AreEqual("2.0.0", store.LastWrittenState.LastSeenVersion);
+        Assert.IsTrue(store.LastWrittenState.AutoPresentDisabled);
+
+        // Reload re-reads from store explicitly.
+        store.SimulateEmptyRead = false;
+        state.Reload();
+        Assert.AreEqual(2, store.ReadCount);
+        Assert.AreEqual("2.0.0", state.LastSeenVersion);
+        Assert.IsTrue(state.AutoPresentDisabled);
+
+        // Write failure (IOException & UnauthorizedAccessException) reverts cache and reports friendly error.
+        foreach (Exception writeError in new Exception[] { new IOException("disk full"), new UnauthorizedAccessException("denied") })
+        {
+            store.ThrowOnWrite = writeError;
+            Assert.IsFalse(state.TrySetAutoPresentDisabled(false, out string? failMsg));
+            Assert.IsFalse(string.IsNullOrWhiteSpace(failMsg));
+            Assert.AreSame(writeError, state.LastWriteError);
+            Assert.IsTrue(state.AutoPresentDisabled, "Failed write must revert cached AutoPresentDisabled.");
+        }
+
+        // Reset clears both version and opt-out.
+        store.ThrowOnWrite = null;
+        state.Reset();
+        Assert.IsNull(state.LastSeenVersion);
+        Assert.IsFalse(state.AutoPresentDisabled);
+        Assert.IsTrue(state.ShouldAutoPresent());
+    }
+
+    [TestMethod]
+    public void LegacyStateFile_WithoutOptOutKey_ReadsCleanly_AndForceFlagBypassesOptOutSuppression()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(tempDir);
+            File.WriteAllText(store.FilePath, "{\n  \"lastSeenWhatsNewVersion\": \"1.1.5\"\n}");
+
+            var state = new WhatsNewState(store);
+            Assert.AreEqual("1.1.5", state.LastSeenVersion);
+            Assert.IsFalse(state.AutoPresentDisabled);
+            Assert.IsTrue(state.ShouldAutoPresent());
+
+            // --force-whats-new still signals force-show regardless of opt-out preference.
+            Assert.IsTrue(WhatsNewSuppressionPolicy.HasForceShowFlag(["--force-whats-new"]));
+            Assert.IsFalse(WhatsNewSuppressionPolicy.ShouldSuppressAutoPresent(["--force-whats-new"], _ => null));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private sealed class CountingWhatsNewStateStore : IWhatsNewStateStore
+    {
+        private WhatsNewPersistedState _state;
+
+        public CountingWhatsNewStateStore(string? initialVersion, bool autoPresentDisabled)
+        {
+            _state = new WhatsNewPersistedState(initialVersion, autoPresentDisabled);
+        }
+
+        public int ReadCount { get; private set; }
+        public bool SimulateEmptyRead { get; set; }
+        public Exception? ThrowOnWrite { get; set; }
+        public WhatsNewPersistedState? LastWrittenState { get; private set; }
+
+        public string? ReadLastSeenVersion() => ReadState().LastSeenVersion;
+
+        public WhatsNewPersistedState ReadState()
+        {
+            ReadCount++;
+            return SimulateEmptyRead ? new WhatsNewPersistedState(null, false) : _state;
+        }
+
+        public void WriteLastSeenVersion(string version) =>
+            WriteState(new WhatsNewPersistedState(version, _state.AutoPresentDisabled));
+
+        public void WriteState(WhatsNewPersistedState state)
+        {
+            if (ThrowOnWrite != null) throw ThrowOnWrite;
+            _state = state;
+            LastWrittenState = state;
+        }
+
+        public void Reset() => _state = new WhatsNewPersistedState(null, false);
     }
 
     private sealed class DisposableSubscriber : IDisposable

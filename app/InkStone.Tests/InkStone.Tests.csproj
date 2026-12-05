@@ -26,6 +26,7 @@
     <Compile Include="..\InkStone.App\WhatsNew\Core\**\*.cs" Link="AppCore\WhatsNew\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\InkStone.App\Native\InkStoneTypes.cs" Link="AppCore\Native\InkStoneTypes.cs" />
     <Compile Include="..\InkStone.App\Native\InkStoneNative.cs" Link="AppCore\Native\InkStoneNative.cs" />
+    <Compile Include="..\InkStone.App\Native\InkStoneNative.BrushImport.cs" Link="AppCore\Native\InkStoneNative.BrushImport.cs" />
     <Compile Include="..\InkStone.App\Native\WandDragHandle.cs" Link="AppCore\Native\WandDragHandle.cs" />
   </ItemGroup>
 

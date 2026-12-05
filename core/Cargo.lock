@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "inkstone-bench"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "inkstone-engine",
  "inkstone-gpu",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "inkstone-engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bytemuck",
  "inkstone-gpu",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "inkstone-ffi"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "inkstone-engine",
  "inkstone-gpu",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "inkstone-gpu"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "parking_lot",
  "windows",
@@ -657,11 +657,12 @@ dependencies = [
 
 [[package]]
 name = "inkstone-io"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "brushkit-abr",
  "brushkit-preview",
  "chrono",
+ "flate2",
  "image",
  "image-webp",
  "lzfse_rust",

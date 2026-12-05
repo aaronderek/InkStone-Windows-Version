@@ -665,12 +665,29 @@ public sealed class ShortcutManagerViewModel : INotifyPropertyChanged, IDisposab
         AccessibilityAnnouncementRequested?.Invoke($"已清除「{action.Title()}」的快捷键。");
     }
 
-    public void ResetAction(ShortcutAction action)
+    public ShortcutAssignResult ResetAction(ShortcutAction action)
     {
         _recorder.StopRecording();
-        FindRow(action)?.ClearFeedback();
-        _store.Reset(action);
-        AccessibilityAnnouncementRequested?.Invoke($"已恢复「{action.Title()}」的默认快捷键。");
+        var row = FindRow(action);
+        var result = _store.TryReset(action, force: false);
+        switch (result.Outcome)
+        {
+            case ShortcutAssignOutcome.Assigned:
+                row?.ClearFeedback();
+                AccessibilityAnnouncementRequested?.Invoke($"已恢复「{action.Title()}」的默认快捷键。");
+                break;
+
+            case ShortcutAssignOutcome.Conflict:
+                var presetBinding = _store.GetPresetBinding(action);
+                var partners = result.ConflictingActions ?? [];
+                bool canSwap = presetBinding is not null && partners.Count == 1 && _store.CanSwap(presetBinding, action, partners[0]);
+                if (presetBinding is not null)
+                    row?.ShowConflict(presetBinding, partners, canSwap);
+                string partnerNames = string.Join("、", partners.Select(p => p.Title()));
+                AccessibilityAnnouncementRequested?.Invoke($"无法恢复「{action.Title()}」默认快捷键：已被 {partnerNames} 占用。");
+                break;
+        }
+        return result;
     }
 
     /// <summary>

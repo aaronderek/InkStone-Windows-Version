@@ -29,6 +29,7 @@ pub struct Pipelines {
     pub apply_layer_mask: ID3D12PipelineState,
     pub invert_layer_mask: ID3D12PipelineState,
     pub paste_layer_mask: ID3D12PipelineState,
+    pub pass_through_mix: ID3D12PipelineState,
 
     pub thumbnail_ground: ID3D12PipelineState,
     pub thumbnail_tile: ID3D12PipelineState,
@@ -82,6 +83,7 @@ impl Pipelines {
             apply_layer_mask: create_compute_pso(device, &compute_root_sig, dxil::APPLY_LAYER_MASK, "applyLayerMask")?,
             invert_layer_mask: create_compute_pso(device, &compute_root_sig, dxil::INVERT_LAYER_MASK, "invertLayerMask")?,
             paste_layer_mask: create_compute_pso(device, &compute_root_sig, dxil::PASTE_LAYER_MASK, "pasteLayerMask")?,
+            pass_through_mix: create_compute_pso(device, &compute_root_sig, dxil::PASS_THROUGH_MIX, "passThroughMix")?,
 
             thumbnail_ground: create_compute_pso(device, &compute_root_sig, dxil::THUMBNAIL_GROUND, "thumbnailGround")?,
             thumbnail_tile: create_compute_pso(device, &compute_root_sig, dxil::THUMBNAIL_TILE, "thumbnailTile")?,

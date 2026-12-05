@@ -801,6 +801,10 @@ INKSTONE_API void inkstone_wand_drag_free(InkWandDrag* drag);
 INKSTONE_API InkStatus inkstone_selection_select_all(InkEngine* engine);
 INKSTONE_API InkStatus inkstone_selection_clear(InkEngine* engine);
 INKSTONE_API InkStatus inkstone_selection_invert(InkEngine* engine);
+INKSTONE_API InkStatus inkstone_selection_refine(
+    InkEngine* engine,
+    int32_t expand,
+    float feather);
 
 INKSTONE_API InkStatus inkstone_selection_from_layer_alpha(
     InkEngine* engine,

@@ -251,6 +251,7 @@ impl<G: GpuBackend> Engine<G> {
             || current.clipped != previous.clipped
             || current.children != previous.children
             || current.kind != previous.kind
+            || current.pass_through != previous.pass_through
         {
             self.invalidate();
         } else if (current.opacity - previous.opacity).abs() > f32::EPSILON
@@ -303,6 +304,9 @@ impl<G: GpuBackend> Engine<G> {
         self.preview_blend(None, None);
         self.attribute(id, "混合模式", |info| {
             info.blend = blend;
+            if blend != Blend::Normal {
+                info.pass_through = false;
+            }
         })
     }
 
@@ -571,6 +575,7 @@ impl<G: GpuBackend> Engine<G> {
                 }
                 layer.info.children.clear();
                 layer.info.kind = LayerKind::Paint;
+                layer.info.pass_through = false;
             }
             let mut batch = self.gpu.begin_batch()?;
             let mut baked: HashMap<(u64, u64), G::Texture> = HashMap::new();
@@ -869,12 +874,30 @@ impl<G: GpuBackend> Engine<G> {
             .copied()
             .filter(|id| self.doc.layers.get(id).map(|l| l.info.visible).unwrap_or(false))
             .collect();
+        fn has_non_normal_blend<T: Clone>(doc: &Painting<T>, id: Uuid) -> bool {
+            let Some(layer) = doc.layers.get(&id) else {
+                return false;
+            };
+            if !layer.info.visible {
+                return false;
+            }
+            if layer.info.blend != Blend::Normal {
+                return true;
+            }
+            layer.info.kind == LayerKind::Group
+                && layer.info.pass_through
+                && layer
+                    .info
+                    .children
+                    .iter()
+                    .any(|&c| has_non_normal_blend(doc, c))
+        }
         let uses_backdrop = !clipping_only
-            && ids.iter().any(|id| {
+            && ids.iter().any(|&id| {
                 self.doc
                     .layers
-                    .get(id)
-                    .map(|l| !l.info.clipped && l.info.blend != Blend::Normal)
+                    .get(&id)
+                    .map(|l| !l.info.clipped && has_non_normal_blend(&self.doc, id))
                     .unwrap_or(false)
             });
         let backdrop: Vec<Uuid> = if uses_backdrop {
@@ -886,6 +909,7 @@ impl<G: GpuBackend> Engine<G> {
         let mut merged = self.rasterized(&ids, &base.name, clipping_only, &backdrop)?;
         merged.info = base.clone();
         merged.info.kind = LayerKind::Paint;
+        merged.info.pass_through = false;
         merged.info.children.clear();
         if !clipping_only {
             merged.info.opacity = 1.0;
@@ -936,6 +960,7 @@ impl<G: GpuBackend> Engine<G> {
         merged.info = info.clone();
         merged.layer_mask = self.doc.layers.get(&id).and_then(|l| l.layer_mask.clone());
         merged.info.kind = LayerKind::Paint;
+        merged.info.pass_through = false;
         merged.info.children.clear();
         let removed: Vec<Uuid> = info
             .children

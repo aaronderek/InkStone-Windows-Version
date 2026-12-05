@@ -325,24 +325,47 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         return result;
     }
 
-    public IReadOnlyList<ShortcutConflict> GetAllConflicts()
+    /// <summary>
+    /// Pure resolution helper: computes effective bindings for <paramref name="config"/>
+    /// without mutating any store instance state.
+    /// </summary>
+    public static Dictionary<ShortcutAction, ShortcutBinding> BuildResolvedBindings(ShortcutConfiguration config)
     {
+        ArgumentNullException.ThrowIfNull(config);
+        var map = ShortcutPresets.BuildBindings(config.ActivePreset);
+        foreach (var (action, ov) in config.Overrides)
+        {
+            if (ov.IsBound) map[action] = ov.Binding!;
+            else if (ov.IsUnbound) map.Remove(action);
+        }
+        return map;
+    }
+
+    /// <summary>
+    /// Pure conflict detector over a resolved binding map (never touches store instance state).
+    /// </summary>
+    public static IReadOnlyList<ShortcutConflict> FindConflicts(
+        IReadOnlyDictionary<ShortcutAction, ShortcutBinding> resolved)
+    {
+        ArgumentNullException.ThrowIfNull(resolved);
         var list = new List<ShortcutConflict>();
         var all = ShortcutActionMetadata.AllActions;
         for (int i = 0; i < all.Length; i++)
         {
             var a = all[i];
-            if (!_resolvedBindings.TryGetValue(a, out var ba)) continue;
+            if (!resolved.TryGetValue(a, out var ba)) continue;
             for (int j = i + 1; j < all.Length; j++)
             {
                 var b = all[j];
-                if (!_resolvedBindings.TryGetValue(b, out var bb)) continue;
+                if (!resolved.TryGetValue(b, out var bb)) continue;
                 if (BindingsConflict(ba, bb))
                     list.Add(new ShortcutConflict(a, b, ba));
             }
         }
         return list;
     }
+
+    public IReadOnlyList<ShortcutConflict> GetAllConflicts() => FindConflicts(_resolvedBindings);
 
     public HashSet<ShortcutAction> GetConflictingActions()
     {
@@ -418,11 +441,43 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         SaveAndNotify();
     }
 
+    /// <summary>
+    /// Conflict-aware reset to the active preset's default binding for <paramref name="action"/>.
+    /// When <paramref name="force"/> is <see langword="false"/> and another action currently holds
+    /// the preset default binding, returns <see cref="ShortcutAssignOutcome.Conflict"/> without mutating state.
+    /// When <paramref name="force"/> is <see langword="true"/>, clears colliding bindings atomically before resetting.
+    /// </summary>
+    public ShortcutAssignResult TryReset(ShortcutAction action, bool force = false)
+    {
+        if (!_configuration.Overrides.ContainsKey(action))
+            return ShortcutAssignResult.AssignedResult;
+
+        var presetBinding = GetPresetBinding(action);
+        if (presetBinding is not null)
+        {
+            var partners = GetConflicts(presetBinding, action);
+            if (partners.Count > 0)
+            {
+                if (!force)
+                    return ShortcutAssignResult.ConflictResult(partners);
+
+                foreach (var other in partners)
+                    SetOverride(null, other);
+            }
+        }
+
+        _configuration.Overrides.Remove(action);
+        SaveAndNotify();
+        return ShortcutAssignResult.AssignedResult;
+    }
+
     public void ApplyPreset(ShortcutPresetId preset, bool clearOverrides = true)
     {
         _configuration.ActivePreset = preset;
         if (clearOverrides)
             _configuration.Overrides.Clear();
+        else
+            SanitizeOverrides(_configuration);
         SaveAndNotify();
     }
 
@@ -443,7 +498,7 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         ShortcutConfiguration? decoded;
         try
         {
-            decoded = DeserializeConfiguration(json, out bool futureVersion, out string? foreignPlatform);
+            decoded = DeserializeConfiguration(json, strictImport: true, out bool futureVersion, out string? foreignPlatform);
             if (futureVersion)
                 throw new InvalidDataException("该快捷键配置由更新版本的砚绘导出，当前版本无法读取。");
             if (!string.IsNullOrEmpty(foreignPlatform))
@@ -463,6 +518,18 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
 
         decoded.Platform = ShortcutConfiguration.CurrentPlatform;
         SanitizeOverrides(decoded);
+
+        // Compute resolved bindings & conflicts purely on the candidate config so live state
+        // is never mutated before validation passes.
+        var candidateResolved = BuildResolvedBindings(decoded);
+        var conflicts = FindConflicts(candidateResolved);
+        if (conflicts.Count > 0)
+        {
+            string detail = string.Join("、", conflicts.Select(c =>
+                $"{c.Action.Title()} ↔ {c.ConflictingAction.Title()}（{c.Binding.GetDisplayString(c.Action)}）"));
+            throw new InvalidDataException($"该快捷键方案包含互相冲突的绑定：{detail}");
+        }
+
         _configuration = decoded;
         SaveAndNotify();
     }
@@ -730,12 +797,7 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
 
     private void RebuildCache()
     {
-        var map = ShortcutPresets.BuildBindings(_configuration.ActivePreset);
-        foreach (var (action, ov) in _configuration.Overrides)
-        {
-            if (ov.IsBound) map[action] = ov.Binding!;
-            else if (ov.IsUnbound) map.Remove(action);
-        }
+        var map = BuildResolvedBindings(_configuration);
         _resolvedBindings = map;
 
         var keys = new HashSet<WinScanKey>();
@@ -763,7 +825,7 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         try
         {
             string json = File.ReadAllText(path);
-            var decoded = DeserializeConfiguration(json, out bool futureVersion, out string? foreignPlatform);
+            var decoded = DeserializeConfiguration(json, strictImport: false, out bool futureVersion, out string? foreignPlatform);
             if (futureVersion || !string.IsNullOrEmpty(foreignPlatform) || decoded is null)
                 return new ShortcutConfiguration();
             return decoded;
@@ -897,11 +959,16 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
 
     private static ShortcutConfiguration? DeserializeConfiguration(
         string json,
+        bool strictImport,
         out bool futureVersion,
         out string? foreignPlatform)
     {
         futureVersion = false;
         foreignPlatform = null;
+
+        using var rawDoc = JsonDocument.Parse(json);
+        if (rawDoc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new FormatException("Shortcut configuration root must be a JSON object.");
 
         var dto = JsonSerializer.Deserialize<WireConfigDto>(json, WireJsonOptions);
         if (dto is null || !dto.Version.HasValue)
@@ -931,6 +998,20 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         if (!ShortcutActionMetadata.TryParsePresetWireId(dto.ActivePreset, out var preset))
             throw new FormatException($"Unknown shortcut preset: {dto.ActivePreset}");
 
+        // Reject duplicate action keys inside overrides atomically on JSON import (JsonSerializer
+        // would otherwise let the last duplicate key win silently).
+        if (strictImport &&
+            rawDoc.RootElement.TryGetProperty("overrides", out var rawOverrides) &&
+            rawOverrides.ValueKind == JsonValueKind.Object)
+        {
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var prop in rawOverrides.EnumerateObject())
+            {
+                if (!seenKeys.Add(prop.Name))
+                    throw new InvalidDataException($"快捷键配置文件的 overrides 中包含重复的动作键「{prop.Name}」，无法导入。");
+            }
+        }
+
         var config = new ShortcutConfiguration
         {
             Version = dto.Version.Value,
@@ -955,7 +1036,7 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
             }
             else if (string.Equals(wireOv.State, "bound", StringComparison.Ordinal) &&
                      wireOv.Binding is not null &&
-                     TryFromWireBinding(wireOv.Binding, out var binding))
+                     TryFromWireBinding(wireAction, wireOv.Binding, strictImport, out var binding))
             {
                 config.Overrides[action] = BindingOverride.Bound(binding);
             }
@@ -964,35 +1045,78 @@ public sealed class ShortcutStore : IShortcutDisplayProvider
         return config;
     }
 
-    private static bool TryFromWireBinding(WireBindingDto dto, out ShortcutBinding binding)
+    private static bool TryFromWireBinding(
+        string wireAction,
+        WireBindingDto dto,
+        bool strictImport,
+        out ShortcutBinding binding)
     {
         if (string.Equals(dto.Type, "key", StringComparison.Ordinal) && dto.Key is { } k)
         {
+            if ((k.Modifiers & ~0x0F) != 0)
+            {
+                if (strictImport)
+                    throw new InvalidDataException($"快捷键「{wireAction}」包含无效的修饰键位掩码（{k.Modifiers}），无法导入。");
+                binding = null!;
+                return false;
+            }
+
             binding = ShortcutBinding.FromKey(new WinKeyStroke(
                 k.ScanCode,
                 k.Extended,
-                (WinModifiers)(k.Modifiers & 0x0F),
+                (WinModifiers)k.Modifiers,
                 k.KeyLabel));
             return true;
         }
 
         if (string.Equals(dto.Type, "gesture", StringComparison.Ordinal) && dto.Gesture is { } g)
         {
-            var button = g.MouseButton?.ToLowerInvariant() switch
+            if ((g.Modifiers & ~0x0F) != 0)
             {
-                "right" => GestureMouseButton.Right,
-                "middle" => GestureMouseButton.Middle,
-                _ => GestureMouseButton.Left,
-            };
+                if (strictImport)
+                    throw new InvalidDataException($"画布手势「{wireAction}」包含无效的修饰键位掩码（{g.Modifiers}），无法导入。");
+                binding = null!;
+                return false;
+            }
+
+            if (!TryParseMouseButton(g.MouseButton, out var button))
+            {
+                if (strictImport)
+                    throw new InvalidDataException($"画布手势「{wireAction}」包含无效的鼠标按键「{g.MouseButton ?? string.Empty}」，无法导入。");
+                binding = null!;
+                return false;
+            }
+
             binding = ShortcutBinding.FromGesture(new CanvasGestureTrigger(
                 g.ScanCode,
                 g.Extended,
-                (WinModifiers)(g.Modifiers & 0x0F),
+                (WinModifiers)g.Modifiers,
                 button));
             return true;
         }
 
         binding = null!;
+        return false;
+    }
+
+    private static bool TryParseMouseButton(string? raw, out GestureMouseButton button)
+    {
+        if (string.Equals(raw, "left", StringComparison.OrdinalIgnoreCase))
+        {
+            button = GestureMouseButton.Left;
+            return true;
+        }
+        if (string.Equals(raw, "right", StringComparison.OrdinalIgnoreCase))
+        {
+            button = GestureMouseButton.Right;
+            return true;
+        }
+        if (string.Equals(raw, "middle", StringComparison.OrdinalIgnoreCase))
+        {
+            button = GestureMouseButton.Middle;
+            return true;
+        }
+        button = default;
         return false;
     }
 }

@@ -144,3 +144,30 @@ void pasteLayerMask(uint3 tid : SV_DispatchThreadID) {
     pasteOut[tid.xy] = float4(gray, gray, gray, 1.0f);
 }
 #endif
+
+// --- passThroughMix ---
+#ifdef ENTRY_PASS_THROUGH_MIX
+cbuffer PassThroughMixConstants : register(b0) {
+    float4 mixParams; // x = opacity, y = hasMask (0 or 1), zw = 0
+};
+RWTexture2D<float4> mixOut : register(u0);
+Texture2D<float4> mixBackdrop : register(t0);
+Texture2D<float4> mixGroup : register(t1);
+Texture2D<float4> mixMask : register(t2);
+
+[numthreads(16, 8, 1)]
+void passThroughMix(uint3 tid : SV_DispatchThreadID) {
+    uint w, h;
+    mixOut.GetDimensions(w, h);
+    if (tid.x < w && tid.y < h) {
+        int3 coord = int3(tid.xy, 0);
+        float weight = mixParams.x;
+        if (mixParams.y > 0.5f) {
+            weight *= mixMask.Load(coord).r;
+        }
+        float4 b = mixBackdrop.Load(coord);
+        float4 g = mixGroup.Load(coord);
+        mixOut[tid.xy] = lerp(b, g, saturate(weight));
+    }
+}
+#endif

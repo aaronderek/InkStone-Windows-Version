@@ -10,10 +10,41 @@ $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $project = Join-Path $repo 'app/InkStone.App/InkStone.App.csproj'
 $installer = Join-Path $repo 'installer/InkStone.iss'
 $compiler = (Get-Command $InnoCompiler -CommandType Application).Source
+& (Join-Path $PSScriptRoot 'check-governance.ps1')
+if ($LASTEXITCODE -ne 0) {
+    throw "Engineering governance checks failed with exit code $LASTEXITCODE."
+}
+
 $version = Select-Xml -LiteralPath $project -XPath '/Project/PropertyGroup/Version' |
-    ForEach-Object { $_.Node.InnerText }
+    ForEach-Object { $_.Node.InnerText.Trim() }
 if ($version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Expected a three-part app version in $project."
+}
+
+$rawMinOs = Select-Xml -LiteralPath $project -XPath '/Project/PropertyGroup/TargetPlatformMinVersion' |
+    ForEach-Object { $_.Node.InnerText.Trim() }
+if ($rawMinOs -notmatch '^(\d+\.\d+\.\d+)(?:\.0)?$') {
+    throw "Expected a valid TargetPlatformMinVersion in $project (got '$rawMinOs')."
+}
+$minOsVersion = $Matches[1]
+
+$requiredRepoAssets = @(
+    'THIRD-PARTY-NOTICES.txt',
+    'installer\Languages\ChineseSimplified.isl',
+    'installer\Assets\WizardImage.bmp',
+    'installer\Assets\WizardImage-125.bmp',
+    'installer\Assets\WizardImage-150.bmp',
+    'installer\Assets\WizardImage-200.bmp',
+    'installer\Assets\WizardSmallImage.bmp',
+    'installer\Assets\WizardSmallImage-125.bmp',
+    'installer\Assets\WizardSmallImage-150.bmp',
+    'installer\Assets\WizardSmallImage-200.bmp'
+)
+foreach ($relAsset in $requiredRepoAssets) {
+    $fullAsset = Join-Path $repo $relAsset
+    if (-not (Test-Path -LiteralPath $fullAsset -PathType Leaf)) {
+        throw "Packaging prerequisite missing: $relAsset."
+    }
 }
 
 $dist = Join-Path $repo 'dist'
@@ -70,7 +101,7 @@ try {
         }
     }
 
-    & $compiler "/DAppVersion=$version" "/DPublishDir=$publish" "/DOutputDir=$dist" $installer
+    & $compiler "/DAppVersion=$version" "/DMinOsVersion=$minOsVersion" "/DPublishDir=$publish" "/DOutputDir=$dist" $installer
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup exited with code $LASTEXITCODE."
     }

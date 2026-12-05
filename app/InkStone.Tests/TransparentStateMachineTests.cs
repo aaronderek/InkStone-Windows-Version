@@ -24,12 +24,6 @@ public sealed unsafe class TransparentStateMachineTests
             string direct = Path.Combine(dir, "app", "InkStone.Tests", "Fixtures", "transparent-state-machine.json");
             if (File.Exists(direct)) return direct;
 
-            string pack = Path.Combine(dir, "Feedback", "InkStone-Windows-1.2.0", "InkStone-Windows-1.2.0", "fixtures", "transparent-state-machine.json");
-            if (File.Exists(pack)) return pack;
-
-            string solved = Path.Combine(dir, "Feedback", "Solved", "InkStone-Windows-1.2.0", "InkStone-Windows-1.2.0", "fixtures", "transparent-state-machine.json");
-            if (File.Exists(solved)) return solved;
-
             dir = Directory.GetParent(dir)?.FullName;
         }
 

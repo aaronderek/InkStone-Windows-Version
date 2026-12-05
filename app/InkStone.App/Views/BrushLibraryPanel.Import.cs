@@ -1,9 +1,9 @@
 using InkStone.App.Models;
+using InkStone.App.Native;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
-using WinRT.Interop;
 
 namespace InkStone.App.Views;
 
@@ -18,8 +18,7 @@ public sealed partial class BrushLibraryPanel
         {
             var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
             foreach (var ext in new[] { ".abr", ".sut", ".brush", ".brushset" }) picker.FileTypeFilter.Add(ext);
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(owner));
-            var files = await picker.PickMultipleFilesAsync();
+            var files = await ModalPickerHost.PickMultipleFilesAsync(picker, source: this, fallback: owner);
             if (files.Count == 0) return;
             ImportProgress.Visibility = Visibility.Visible;
             var report = await vm.ImportBrushesAsync(files.Select(f => f.Path).ToArray());

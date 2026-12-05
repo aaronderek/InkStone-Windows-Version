@@ -1006,6 +1006,193 @@ public sealed class ShortcutCoreTests
         Assert.IsFalse(WintabEraserDetector.IsWintabEraser(0u, 0u, "Stylus Tip"));
     }
 
+    [TestMethod]
+    public void ImportJson_RejectsCrossActionConflicts_DuplicateKeys_InvalidMouseButton_AndInvalidModifierBitsAtomically()
+    {
+        var store = new ShortcutStore(inMemoryOnly: true);
+        Assert.AreEqual(ShortcutAssignOutcome.Assigned,
+            store.Assign(ShortcutBinding.FromKey(WinScanCodeMap.T), ShortcutAction.ToolBrush).Outcome);
+        var baseline = store.Configuration;
+        int notifyCount = 0;
+        store.Changed += () => notifyCount++;
+
+        // 1. Key vs preset conflict: moving FileSave onto Ctrl+N (owned by FileNew) must reject atomically.
+        string keyConflictJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "fileSave": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 49, "extended": false, "modifiers": 1, "keyLabel": "N" } }
+            }
+          }
+        }
+        """;
+        var keyEx = Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(keyConflictJson));
+        StringAssert.Contains(keyEx.Message, "冲突");
+        Assert.AreEqual(baseline, store.Configuration);
+        Assert.AreEqual(0, store.GetAllConflicts().Count);
+        Assert.AreEqual(0, notifyCount);
+
+        // 2. Gesture vs preset conflict: binding GesturePan to Alt+LeftDrag collides with GestureEyedropper.
+        string gestureConflictJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "gesturePan": {
+              "state": "bound",
+              "binding": { "type": "gesture", "gesture": { "scanCode": null, "extended": false, "modifiers": 2, "mouseButton": "left" } }
+            }
+          }
+        }
+        """;
+        var gestEx = Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(gestureConflictJson));
+        StringAssert.Contains(gestEx.Message, "冲突");
+        Assert.AreEqual(baseline, store.Configuration);
+
+        // 3. Two overrides colliding with each other on an unused key (F6).
+        string peerConflictJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "toolBrush": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 64, "extended": false, "modifiers": 0, "keyLabel": "F6" } }
+            },
+            "toolEraser": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 64, "extended": false, "modifiers": 0, "keyLabel": "F6" } }
+            }
+          }
+        }
+        """;
+        Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(peerConflictJson));
+        Assert.AreEqual(baseline, store.Configuration);
+
+        // 4. Duplicate action keys inside overrides JSON object must reject atomically.
+        string duplicateKeyJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "toolBrush": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 64, "extended": false, "modifiers": 0, "keyLabel": "F6" } }
+            },
+            "toolBrush": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 65, "extended": false, "modifiers": 0, "keyLabel": "F7" } }
+            }
+          }
+        }
+        """;
+        var dupEx = Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(duplicateKeyJson));
+        StringAssert.Contains(dupEx.Message, "重复");
+        Assert.AreEqual(baseline, store.Configuration);
+
+        // 5. Unknown mouseButton string must NOT silently coerce to Left.
+        string badMouseButtonJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "gestureResizeBrush": {
+              "state": "bound",
+              "binding": { "type": "gesture", "gesture": { "scanCode": null, "extended": false, "modifiers": 2, "mouseButton": "righ" } }
+            }
+          }
+        }
+        """;
+        var mbEx = Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(badMouseButtonJson));
+        StringAssert.Contains(mbEx.Message, "鼠标按键");
+        Assert.AreEqual(baseline, store.Configuration);
+
+        // 6. Invalid modifier high bits (>= 16) must be rejected instead of silently masked.
+        string badModKeyJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "toolBrush": {
+              "state": "bound",
+              "binding": { "type": "key", "key": { "scanCode": 64, "extended": false, "modifiers": 16, "keyLabel": "F6" } }
+            }
+          }
+        }
+        """;
+        Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(badModKeyJson));
+        Assert.AreEqual(baseline, store.Configuration);
+
+        string badModGestureJson = """
+        {
+          "version": 1,
+          "platform": "windows",
+          "activePreset": "inkstoneDefault",
+          "overrides": {
+            "gestureResizeBrush": {
+              "state": "bound",
+              "binding": { "type": "gesture", "gesture": { "scanCode": null, "extended": false, "modifiers": 34, "mouseButton": "right" } }
+            }
+          }
+        }
+        """;
+        Assert.ThrowsExactly<InvalidDataException>(() => store.ImportJson(badModGestureJson));
+        Assert.AreEqual(baseline, store.Configuration);
+        Assert.AreEqual(0, notifyCount, "Rejected imports must never emit Changed notifications.");
+    }
+
+    [TestMethod]
+    public void TryReset_AndViewModelResetAction_DetectConflicts_SupportForceOverride_AndSurfaceInlineConflictUi()
+    {
+        var store = new ShortcutStore(inMemoryOnly: true);
+        var uiPrefs = new ShortcutUiPreferencesStore(inMemoryOnly: true);
+        using var vm = new ShortcutManagerViewModel(store, uiPrefs);
+
+        // Move default Brush key ('B') onto PanelReference (unbinding ToolBrush via ReplaceConflicts).
+        var keyB = ShortcutBinding.FromKey(WinScanCodeMap.B);
+        store.ReplaceConflicts(keyB, ShortcutAction.PanelReference);
+        Assert.IsNull(store.GetBinding(ShortcutAction.ToolBrush));
+        Assert.AreEqual("B", store.GetDisplayString(ShortcutAction.PanelReference));
+
+        // Conflict-aware TryReset(force: false) must detect collision with PanelReference without mutating.
+        var resetConflict = store.TryReset(ShortcutAction.ToolBrush, force: false);
+        Assert.AreEqual(ShortcutAssignOutcome.Conflict, resetConflict.Outcome);
+        CollectionAssert.AreEqual(new[] { ShortcutAction.PanelReference }, resetConflict.ConflictingActions!.ToArray());
+        Assert.IsNull(store.GetBinding(ShortcutAction.ToolBrush));
+        Assert.AreEqual(0, store.GetAllConflicts().Count);
+
+        // ViewModel.ResetAction surfaces inline conflict UI instead of creating a silent conflict.
+        var vmResult = vm.ResetAction(ShortcutAction.ToolBrush);
+        Assert.AreEqual(ShortcutAssignOutcome.Conflict, vmResult.Outcome);
+        var brushRow = vm.FindRow(ShortcutAction.ToolBrush)!;
+        Assert.IsTrue(brushRow.IsConflictFeedback);
+        Assert.AreEqual(keyB, brushRow.PendingConflictBinding);
+
+        // Resolving via Replace cleanly restores ToolBrush='B' and unbinds PanelReference.
+        vm.ResolveConflictReplace(ShortcutAction.ToolBrush);
+        Assert.AreEqual("B", store.GetDisplayString(ShortcutAction.ToolBrush));
+        Assert.IsNull(store.GetBinding(ShortcutAction.PanelReference));
+        Assert.AreEqual(0, store.GetAllConflicts().Count);
+        Assert.IsFalse(brushRow.HasFeedback);
+
+        // Force reset clears colliding action atomically.
+        store.ReplaceConflicts(keyB, ShortcutAction.PanelReference);
+        var forceReset = store.TryReset(ShortcutAction.ToolBrush, force: true);
+        Assert.AreEqual(ShortcutAssignOutcome.Assigned, forceReset.Outcome);
+        Assert.AreEqual("B", store.GetDisplayString(ShortcutAction.ToolBrush));
+        Assert.IsNull(store.GetBinding(ShortcutAction.PanelReference));
+        Assert.AreEqual(0, store.GetAllConflicts().Count);
+    }
+
     private sealed class RecordingShortcutTarget : IShortcutActionTarget
     {
         public List<string> Calls { get; } = [];

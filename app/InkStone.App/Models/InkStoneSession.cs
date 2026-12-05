@@ -725,6 +725,18 @@ public sealed unsafe partial class InkStoneSession : IDisposable
     public void ClearSelection() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_selection_clear(_engine); } }
     public void InvertSelection() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_selection_invert(_engine); } }
 
+    public InkStatus RefineSelection(int expand, float feather)
+    {
+        lock (_sync)
+        {
+            if (_engine == 0) return InkStatus.ErrInvalidState;
+            InkStatus st = InkStoneNative.inkstone_selection_refine(_engine, expand, feather);
+            LastError = st == InkStatus.Ok ? null : InkStoneNative.GetLastError();
+            DrainNotificationsLocked();
+            return st;
+        }
+    }
+
     public void SelectFromLayerAlpha(Guid layerId, InkMaskOp op)
     {
         lock (_sync)
@@ -1064,18 +1076,29 @@ public sealed unsafe partial class InkStoneSession : IDisposable
         }, Guid.Empty);
     }
 
-    public Guid ImportLibraryProject(string filePath, Guid stackId = default)
+    public Guid ImportLibraryProject(string filePath, Guid stackId = default) =>
+        ImportLibraryProject(filePath, out _, stackId);
+
+    public Guid ImportLibraryProject(string filePath, out InkStatus status, Guid stackId = default)
     {
-        return WithGalleryIndex(() =>
+        InkStatus localStatus = InkStatus.ErrInvalidState;
+        Guid imported = WithGalleryIndex(() =>
         {
-            if (_library == 0 || _engine == 0) return Guid.Empty;
+            if (_library == 0 || _engine == 0)
+            {
+                localStatus = InkStatus.ErrInvalidState;
+                return Guid.Empty;
+            }
             InkStatus st = InkStoneNative.inkstone_library_import_project(
                 _library, _engine, filePath, InkUuid.FromGuid(stackId), out InkUuid id);
+            localStatus = st;
             LastError = st == InkStatus.Ok ? null : InkStoneNative.GetLastError();
             DrainNotificationsLocked();
             if (st == InkStatus.Ok) SetLibraryRecoverySource(id.ToGuid());
             return st == InkStatus.Ok ? id.ToGuid() : Guid.Empty;
         }, Guid.Empty);
+        status = localStatus;
+        return imported;
     }
 
     public InkStatus OpenLibraryProject(Guid projectId)

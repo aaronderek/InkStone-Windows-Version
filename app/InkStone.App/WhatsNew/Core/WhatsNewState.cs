@@ -4,16 +4,22 @@ using System.IO;
 namespace InkStone.App.WhatsNew;
 
 /// <summary>
-/// Version-gated What's New presentation state machine with crash-safe persist-before-show semantics.
+/// Version-gated What's New presentation state machine with crash-safe persist-before-show semantics
+/// and an optional "don't show automatically" user preference (PR #38 refined).
 /// </summary>
 public sealed class WhatsNewState
 {
+    // Intentionally gates on the major.minor feature release series ("1.2.0") so patch releases
+    // like v1.2.1 do not re-prompt users who already saw the 1.2 What's New guide.
     public const string CurrentVersion = "1.2.0";
     public const string DisplayVersion = "1.2";
     public const string VersionBadgeText = "v1.2.0";
     public const string StorageKeyName = "lastSeenWhatsNewVersion";
+    public const string AutoPresentDisabledKeyName = "autoPresentDisabled";
 
     private readonly IWhatsNewStateStore _store;
+    private string? _lastSeenVersion;
+    private bool _autoPresentDisabled;
     private string? _markedSeenInSessionVersion;
 
     public Exception? LastWriteError { get; private set; }
@@ -21,38 +27,59 @@ public sealed class WhatsNewState
     public WhatsNewState(IWhatsNewStateStore? store = null)
     {
         _store = store ?? new FileWhatsNewStateStore();
+        Reload();
     }
 
-    public string? LastSeenVersion
+    /// <summary>
+    /// Reloads cached state from the backing store.
+    /// </summary>
+    public void Reload()
     {
-        get
-        {
-            string? persisted = _store.ReadLastSeenVersion();
-            return persisted ?? _markedSeenInSessionVersion;
-        }
+        var persisted = _store.ReadState();
+        _lastSeenVersion = string.IsNullOrWhiteSpace(persisted.LastSeenVersion)
+            ? null
+            : persisted.LastSeenVersion.Trim();
+        _autoPresentDisabled = persisted.AutoPresentDisabled;
     }
+
+    public string? LastSeenVersion => _lastSeenVersion ?? _markedSeenInSessionVersion;
+
+    /// <summary>
+    /// True when the user opted out of automatic startup What's New presentation.
+    /// Manual replay from "帮助 → 砚绘新特性" and <c>--force-whats-new</c> remain unaffected.
+    /// </summary>
+    public bool AutoPresentDisabled => _autoPresentDisabled;
+
+    public bool ShouldAutoPresent(string currentVersion = CurrentVersion) => ShouldPresent(currentVersion);
 
     public bool ShouldPresent(string currentVersion = CurrentVersion)
     {
+        if (_autoPresentDisabled)
+        {
+            return false;
+        }
         if (string.Equals(_markedSeenInSessionVersion, currentVersion, StringComparison.Ordinal))
         {
             return false;
         }
-        return !string.Equals(_store.ReadLastSeenVersion(), currentVersion, StringComparison.Ordinal);
+        return !string.Equals(_lastSeenVersion, currentVersion, StringComparison.Ordinal);
     }
 
     /// <summary>
-    /// Persists <paramref name="version"/> immediately (flushed to disk) so a crash or forced kill
-    /// while viewing the window never triggers duplicate prompts on the next launch.
+    /// Persists <paramref name="version"/> alongside the cached <see cref="AutoPresentDisabled"/>
+    /// preference immediately (flushed to disk) so a crash or forced kill while viewing the window
+    /// never triggers duplicate prompts on the next launch and never wipes the opt-out flag.
     /// </summary>
     public bool MarkSeen(string version = CurrentVersion)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        _markedSeenInSessionVersion = version;
+        string normalized = version.Trim();
+        _markedSeenInSessionVersion = normalized;
         LastWriteError = null;
         try
         {
-            _store.WriteLastSeenVersion(version);
+            _store.WriteState(new WhatsNewPersistedState(normalized, _autoPresentDisabled));
+            _lastSeenVersion = normalized;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -62,8 +89,37 @@ public sealed class WhatsNewState
         }
     }
 
+    /// <summary>
+    /// Updates and persists the "don't show What's New automatically" preference as a full state
+    /// snapshot. On I/O or permission failure, reverts the cached flag and returns
+    /// <see langword="false"/> with a localized user-facing error message instead of throwing.
+    /// </summary>
+    public bool TrySetAutoPresentDisabled(bool disabled, out string? error)
+    {
+        bool previous = _autoPresentDisabled;
+        LastWriteError = null;
+        error = null;
+        _autoPresentDisabled = disabled;
+
+        try
+        {
+            string? effectiveVersion = _lastSeenVersion ?? _markedSeenInSessionVersion;
+            _store.WriteState(new WhatsNewPersistedState(effectiveVersion, disabled));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _autoPresentDisabled = previous;
+            LastWriteError = ex;
+            error = "无法保存新特性显示偏好，请检查本地配置目录的写入权限。";
+            return false;
+        }
+    }
+
     public void Reset()
     {
+        _lastSeenVersion = null;
+        _autoPresentDisabled = false;
         _markedSeenInSessionVersion = null;
         LastWriteError = null;
         _store.Reset();

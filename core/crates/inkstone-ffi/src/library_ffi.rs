@@ -207,7 +207,14 @@ pub unsafe extern "C" fn inkstone_library_create_project(
             stack_id_or_zero.to_option_uuid(),
             cover_png.as_deref(),
         )?;
+        let mut notifications = Vec::new();
+        while let Some(msg) = candidate.take_notification() {
+            notifications.push(msg);
+        }
         eng.replace(candidate.doc, true);
+        for msg in notifications {
+            eng.push_message(msg);
+        }
         if !out_project_id.is_null() {
             *out_project_id = InkUuid::from_uuid(project.id);
         }
@@ -245,7 +252,14 @@ pub unsafe extern "C" fn inkstone_library_import_project(
             stack_id_or_zero.to_option_uuid(),
             cover_png.as_deref(),
         )?;
+        let mut notifications = Vec::new();
+        while let Some(msg) = candidate.take_notification() {
+            notifications.push(msg);
+        }
         eng.replace(candidate.doc, true);
+        for msg in notifications {
+            eng.push_message(msg);
+        }
         if !out_project_id.is_null() {
             *out_project_id = InkUuid::from_uuid(project.id);
         }

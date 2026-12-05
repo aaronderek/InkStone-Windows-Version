@@ -5,13 +5,33 @@ using System.Text.Json;
 namespace InkStone.App.WhatsNew;
 
 /// <summary>
-/// Storage abstraction for What's New version gating (supports atomic file persistence and isolated unit tests).
+/// Immutable persisted snapshot of What's New state so writing any field always persists
+/// the complete snapshot and a transient read error can never wipe a sibling field.
+/// </summary>
+public sealed record WhatsNewPersistedState(
+    string? LastSeenVersion,
+    bool AutoPresentDisabled);
+
+/// <summary>
+/// Storage abstraction for What's New version gating and auto-present preference
+/// (supports atomic file persistence and isolated unit tests).
 /// </summary>
 public interface IWhatsNewStateStore
 {
     string? ReadLastSeenVersion();
     void WriteLastSeenVersion(string version);
     void Reset();
+
+    WhatsNewPersistedState ReadState() => new(ReadLastSeenVersion(), false);
+
+    void WriteState(WhatsNewPersistedState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (!string.IsNullOrWhiteSpace(state.LastSeenVersion))
+        {
+            WriteLastSeenVersion(state.LastSeenVersion);
+        }
+    }
 }
 
 /// <summary>
@@ -20,10 +40,12 @@ public interface IWhatsNewStateStore
 public sealed class InMemoryWhatsNewStateStore : IWhatsNewStateStore
 {
     private string? _lastSeenVersion;
+    private bool _autoPresentDisabled;
 
-    public InMemoryWhatsNewStateStore(string? initialVersion = null)
+    public InMemoryWhatsNewStateStore(string? initialVersion = null, bool autoPresentDisabled = false)
     {
-        _lastSeenVersion = initialVersion;
+        _lastSeenVersion = string.IsNullOrWhiteSpace(initialVersion) ? null : initialVersion.Trim();
+        _autoPresentDisabled = autoPresentDisabled;
     }
 
     public string? ReadLastSeenVersion() => _lastSeenVersion;
@@ -31,10 +53,23 @@ public sealed class InMemoryWhatsNewStateStore : IWhatsNewStateStore
     public void WriteLastSeenVersion(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        _lastSeenVersion = version;
+        _lastSeenVersion = version.Trim();
     }
 
-    public void Reset() => _lastSeenVersion = null;
+    public WhatsNewPersistedState ReadState() => new(_lastSeenVersion, _autoPresentDisabled);
+
+    public void WriteState(WhatsNewPersistedState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        _lastSeenVersion = string.IsNullOrWhiteSpace(state.LastSeenVersion) ? null : state.LastSeenVersion.Trim();
+        _autoPresentDisabled = state.AutoPresentDisabled;
+    }
+
+    public void Reset()
+    {
+        _lastSeenVersion = null;
+        _autoPresentDisabled = false;
+    }
 }
 
 /// <summary>
@@ -70,33 +105,53 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
         FilePath = Path.Combine(_directory, FileName);
     }
 
-    public string? ReadLastSeenVersion()
+    public string? ReadLastSeenVersion() => ReadState().LastSeenVersion;
+
+    public WhatsNewPersistedState ReadState()
     {
         try
         {
-            if (!File.Exists(FilePath)) return null;
+            if (!File.Exists(FilePath)) return new(null, false);
             using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (stream.Length is 0 or > 16 * 1024) return null;
+            if (stream.Length is 0 or > 16 * 1024) return new(null, false);
             using var doc = JsonDocument.Parse(stream);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return new(null, false);
+
+            string? version = null;
             if (doc.RootElement.TryGetProperty(WhatsNewState.StorageKeyName, out var prop) &&
                 prop.ValueKind == JsonValueKind.String)
             {
                 string? value = prop.GetString();
-                return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                version = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
             }
-            return null;
+
+            bool autoPresentDisabled =
+                doc.RootElement.TryGetProperty(WhatsNewState.AutoPresentDisabledKeyName, out var flag) &&
+                flag.ValueKind == JsonValueKind.True;
+
+            return new(version, autoPresentDisabled);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            return null;
+            return new(null, false);
         }
     }
 
     public void WriteLastSeenVersion(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        var current = ReadState();
+        WriteState(new WhatsNewPersistedState(version.Trim(), current.AutoPresentDisabled));
+    }
+
+    public void WriteState(WhatsNewPersistedState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
         Directory.CreateDirectory(_directory);
+
+        string? normalizedVersion = string.IsNullOrWhiteSpace(state.LastSeenVersion)
+            ? null
+            : state.LastSeenVersion.Trim();
 
         string tempPath = Path.Combine(_directory, $"whats_new_state.{Guid.NewGuid():N}.tmp");
         try
@@ -106,7 +161,14 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
                 using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions { Indented = true }))
                 {
                     writer.WriteStartObject();
-                    writer.WriteString(WhatsNewState.StorageKeyName, version.Trim());
+                    if (normalizedVersion is not null)
+                    {
+                        writer.WriteString(WhatsNewState.StorageKeyName, normalizedVersion);
+                    }
+                    if (state.AutoPresentDisabled)
+                    {
+                        writer.WriteBoolean(WhatsNewState.AutoPresentDisabledKeyName, true);
+                    }
                     writer.WriteEndObject();
                     writer.Flush();
                 }

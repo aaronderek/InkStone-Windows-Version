@@ -1,5 +1,5 @@
 InkStone Windows Version
-Third-party notices for v1.1.0
+Third-party notices for v1.2.1
 © TigerMaxxin 2026
 
 InkStone's own source is released under the MIT License in LICENSE.txt

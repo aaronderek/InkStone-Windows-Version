@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Windows x64 Governance, Rust Core & WinUI 3
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      INKSTONE_USE_WARP: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+
+      - name: Locate Windows SDK dxc.exe
+        run: |
+          $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kitsRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $dxc) {
+            throw 'Unable to locate dxc.exe under Windows Kits\10\bin.'
+          }
+          Write-Host "Using DXC: $dxc"
+          "INKSTONE_DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Engineering governance checks
+        run: pwsh -NoProfile -File .\scripts\check-governance.ps1
+
+      - name: Rust Clippy (locked workspace)
+        run: cargo clippy --locked --manifest-path core/Cargo.toml --workspace --all-targets
+
+      - name: Rust tests — IO, Engine & FFI (WARP)
+        run: cargo test --locked --manifest-path core/Cargo.toml -p inkstone-io -p inkstone-engine -p inkstone-ffi
+
+      - name: Rust tests — GPU unit tests (WARP)
+        run: cargo test --locked --manifest-path core/Cargo.toml -p inkstone-gpu --lib
+
+      - name: Rust tests — GPU smoke tests (WARP)
+        run: cargo test --locked --manifest-path core/Cargo.toml -p inkstone-gpu --test gpu_smoke -- --skip adapter_selection_and_shared_tiles
+
+      - name: Build native inkstone_core.dll (Release)
+        run: cargo build --locked --release --manifest-path core/Cargo.toml -p inkstone-ffi
+
+      - name: Build WinUI 3 app (Release x64)
+        run: dotnet build app/InkStone.App/InkStone.App.csproj -c Release -p:Platform=x64 --verbosity minimal
+
+      - name: Run C# core & FFI unit tests
+        run: dotnet test app/InkStone.Tests/InkStone.Tests.csproj -c Release -p:Platform=x64 --verbosity minimal

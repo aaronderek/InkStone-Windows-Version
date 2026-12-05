@@ -406,8 +406,16 @@ pub struct LayerInfo {
     pub opacity: f32,
     #[serde(default)]
     pub blend: BlendMode,
+    /// Group pass-through compositing (`pass` in PSD). Omitted when false so `.inkstone`
+    /// manifests stay byte-compatible with InkStone macOS.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pass_through: bool,
     #[serde(default, with = "uuid_vec_upper")]
     pub children: Vec<Uuid>,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_true() -> bool {
@@ -429,6 +437,7 @@ impl LayerInfo {
             clipped: false,
             opacity: 1.0,
             blend: BlendMode::Normal,
+            pass_through: false,
             children: Vec::new(),
         }
     }
@@ -503,6 +512,95 @@ impl LayerData {
             layer_mask: None,
         }
     }
+}
+
+/// Non-fatal downgrade or lossiness encountered while importing an external file (e.g. PSD).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportWarning {
+    /// Layered PSD fell back to its baked compatibility composite image.
+    PsdFlattenedFallback { reason: String },
+    /// One or more PSD semantic features (text, smart objects, styles, fills, etc.) were
+    /// rasterized or ignored during import.
+    PsdSemanticDowngrade {
+        text_layers: usize,
+        smart_objects: usize,
+        fill_layers: usize,
+        adjustment_layers: usize,
+        layer_styles: usize,
+        vector_masks: usize,
+    },
+    /// One or more unsupported PSD blend modes were mapped to Normal.
+    PsdUnknownBlendModes { count: usize, keys: Vec<String> },
+}
+
+/// Structured summary accompanying an imported `PaintingDocument`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub warnings: Vec<ImportWarning>,
+    /// True when document DPI was parsed from explicit file metadata; false when defaulted to 300 DPI.
+    pub dpi_explicit: bool,
+}
+
+impl ImportReport {
+    /// Formats a concise user-facing Chinese warning summary for UI notifications,
+    /// returning `None` when import was lossless with respect to supported features.
+    pub fn user_summary_zh(&self) -> Option<String> {
+        if self.warnings.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for warning in &self.warnings {
+            match warning {
+                ImportWarning::PsdFlattenedFallback { reason } => {
+                    parts.push(format!("已按内嵌合成图导入（未保留图层：{reason}）"));
+                }
+                ImportWarning::PsdSemanticDowngrade {
+                    text_layers,
+                    smart_objects,
+                    fill_layers,
+                    adjustment_layers,
+                    layer_styles,
+                    vector_masks,
+                } => {
+                    if *text_layers > 0 {
+                        parts.push(format!("{text_layers} 个文字图层已栅格化"));
+                    }
+                    if *smart_objects > 0 {
+                        parts.push(format!("{smart_objects} 个智能对象已栅格化"));
+                    }
+                    if *fill_layers > 0 {
+                        parts.push(format!("{fill_layers} 个填充图层已栅格化"));
+                    }
+                    if *adjustment_layers > 0 {
+                        parts.push(format!("{adjustment_layers} 个调整图层已忽略"));
+                    }
+                    if *layer_styles > 0 {
+                        parts.push(format!("{layer_styles} 个图层样式已忽略"));
+                    }
+                    if *vector_masks > 0 {
+                        parts.push(format!("{vector_masks} 个矢量蒙版已忽略"));
+                    }
+                }
+                ImportWarning::PsdUnknownBlendModes { count, .. } => {
+                    if *count > 0 {
+                        parts.push(format!("{count} 个不支持的混合模式已转为正常"));
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("PSD 导入提示：{}", parts.join("；")))
+        }
+    }
+}
+
+/// Combined result of importing an external document along with its structured `ImportReport`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportOutcome {
+    pub document: PaintingDocument,
+    pub report: ImportReport,
 }
 
 /// Pure-CPU document snapshot used for `.inkstone` serialization, PSD import, and image I/O.
@@ -582,6 +680,7 @@ impl PaintingDocument {
                 || !layer.info.opacity.is_finite()
                 || !(0.0..=1.0).contains(&layer.info.opacity)
                 || (layer.info.kind != LayerKind::Group && !layer.info.children.is_empty())
+                || (layer.info.kind != LayerKind::Group && layer.info.pass_through)
             {
                 return Err(IoError::Format("图层数据无效。".into()));
             }
