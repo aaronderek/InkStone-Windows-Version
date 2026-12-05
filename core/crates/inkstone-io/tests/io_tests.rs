@@ -860,6 +860,9 @@ fn library_index_failure_preserves_existing_projects() {
 
     fs::rename(&index, &index_backup).unwrap();
     fs::create_dir(&index).unwrap();
+    assert!(library.create_project_with_lock("恢复", &painting, None, Some(b"cover"), true).is_err());
+    assert_eq!(fs::read_dir(library.projects_dir()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(thumb.parent().unwrap()).unwrap().count(), 1);
     assert!(library.delete_project(project.id).is_err());
     assert!(library.project(project.id).is_some());
     assert_eq!(library.stack(stack.id).unwrap().modified_at, original_stack.modified_at);
@@ -1447,6 +1450,14 @@ fn issue_26_psd_zip_and_zip_prediction_layers_bomb_and_import_report() {
     assert!(summary.contains("1 个智能对象已栅格化"));
     assert!(summary.contains("1 个不支持的混合模式已转为正常"));
 
+    for tag in [b"SoLE", b"plLd", b"PlLd"] {
+        let psd = build_zip_psd(2, &[(tag, &[0; 4])], b"norm", false);
+        let outcome = import_psd_bytes_with_report(&psd, "smart").unwrap();
+        assert!(outcome.report.warnings.iter().any(|warning| matches!(
+            warning, ImportWarning::PsdSemanticDowngrade { smart_objects: 1, .. }
+        )));
+    }
+
     // 4. 16-bit PSD fails fast with IoError::Unsupported.
     let mut psd16 = build_zip_psd(2, &[], b"norm", false);
     psd16[22..24].copy_from_slice(&16u16.to_be_bytes());
@@ -1496,6 +1507,27 @@ fn issue_27_psd_composite_fallback_respects_merged_alpha_and_unmattes_white() {
         .iter()
         .any(|w| matches!(w, ImportWarning::PsdFlattenedFallback { .. })));
     assert_eq!(read_doc_pixel(&outcome.document, 1, 1), [128, 0, 0, 128]);
+
+    // Valid composite-only files with an empty layer-info and global mask section.
+    // A tag-like string in an unrelated block must leave the fourth plane opaque.
+    for tagged in [false, true] {
+        let mut section = vec![0; 8];
+        section.extend_from_slice(b"8BIMtest");
+        section.extend_from_slice(&9u32.to_be_bytes());
+        section.extend_from_slice(b"!8BIMMtrn");
+        section.extend_from_slice(&[0; 3]);
+        if tagged {
+            section.extend_from_slice(b"8BIMMtrn");
+            section.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let mut psd = transparent_psd[..34].to_vec();
+        psd.extend_from_slice(&(section.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&section);
+        psd.extend_from_slice(&transparent_psd[transparent_psd.len() - 66..]);
+        let doc = import_psd_bytes(&psd, "global tags").unwrap();
+        let expected = if tagged { [128, 0, 0, 128] } else { [255, 127, 127, 255] };
+        assert_eq!(read_doc_pixel(&doc, 1, 1), expected);
+    }
 
     // Case B: raw_layer_count > 0 => channel 3 is a spot/saved-selection channel (value 0), NOT transparency.
     // Document must stay opaque (200, 100, 50, 255).

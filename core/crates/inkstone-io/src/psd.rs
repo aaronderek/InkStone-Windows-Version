@@ -118,6 +118,40 @@ impl<R: Read + Seek> StreamReader<R> {
     }
 }
 
+/// PSD v1 global tags follow the global mask and have four-byte payload alignment.
+fn global_merged_transparency<R: Read + Seek>(
+    reader: &mut StreamReader<R>,
+    layer_info_end: u64,
+    section_end: u64,
+) -> IoResult<bool> {
+    if layer_info_end + 4 > section_end {
+        return Ok(false);
+    }
+    reader.seek(layer_info_end)?;
+    let mask_len = u64::from(reader.read_u32_be()?);
+    if mask_len > section_end - reader.pos {
+        return Ok(false);
+    }
+    reader.skip(mask_len)?;
+    while reader.pos + 12 <= section_end {
+        let mut header = [0; 12];
+        reader.read_exact_into(&mut header)?;
+        if !matches!(&header[..4], b"8BIM" | b"8B64") {
+            break;
+        }
+        let len = u64::from(u32::from_be_bytes(header[8..].try_into().unwrap()));
+        let padded_len = (len + 3) & !3;
+        if padded_len > section_end - reader.pos {
+            break;
+        }
+        if &header[4..8] == b"Mtrn" {
+            return Ok(true);
+        }
+        reader.skip(padded_len)?;
+    }
+    Ok(false)
+}
+
 #[derive(Debug, Clone)]
 struct ChannelMeta {
     id: i16,
@@ -199,11 +233,16 @@ struct ZipStream {
 
 impl ZipStream {
     fn new(start: u64, end: u64, width: i64, height: i64, predicted: bool) -> IoResult<Self> {
-        let row_width = usize::try_from(width)
-            .map_err(|_| IoError::Format("PSD ZIP 通道宽度溢出。".into()))?;
-        let expected_total = (width as u64)
-            .checked_mul(height as u64)
-            .ok_or_else(|| IoError::Format("PSD ZIP 通道尺寸溢出。".into()))?;
+        // Clipping still inflates full source rows and skips all rows above the canvas.
+        // Bound scratch space and work per layer or mask channel by the canvas side limit.
+        let valid_side = 1..=i64::from(MAX_CANVAS_SIDE);
+        if !valid_side.contains(&width) || !valid_side.contains(&height) {
+            return Err(IoError::Format(format!(
+                "PSD ZIP 图层或蒙版通道尺寸 {width}×{height} 超出上限 {MAX_CANVAS_SIDE}。"
+            )));
+        }
+        let row_width = width as usize;
+        let expected_total = width as u64 * height as u64;
         let out_cap = row_width.clamp(4096, 32 * 1024);
         Ok(Self {
             decompress: Decompress::new(true),
@@ -668,6 +707,9 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     }
     let layer_info_len = u64::from(r.read_u32_be()?);
     let layer_info_end = r.pos + layer_info_len;
+    let layer_info_start = r.pos;
+    let global_alpha = global_merged_transparency(r, layer_info_end, layer_mask_end)?;
+    r.seek(layer_info_start)?;
     if layer_info_len == 0 || layer_info_end > layer_mask_end || r.pos + 2 > layer_info_end {
         let reason = if layer_info_len == 0 {
             None
@@ -685,7 +727,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
             color_space,
             dpi,
             dpi_explicit,
-            false,
+            global_alpha,
             reason,
             fallback_name,
         );
@@ -694,7 +736,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
     let raw_layer_count = r.read_i16_be()?;
     // Per Adobe PSD spec: a negative layer count indicates that the first alpha channel in the
     // merged Image Data section holds canvas transparency (and RGB is white-matted).
-    let has_merged_alpha = raw_layer_count < 0;
+    let has_merged_alpha = raw_layer_count < 0 || global_alpha;
     let layer_count = usize::from(raw_layer_count.unsigned_abs());
     if layer_count == 0 || layer_count > MAX_LAYERS {
         let reason = if layer_count == 0 {
@@ -924,7 +966,7 @@ fn parse_psd<R: Read + Seek>(r: &mut StreamReader<R>, fallback_name: &str) -> Io
                 }
             } else if key == "TySh" || key == "tySh" {
                 has_text = true;
-            } else if key == "SoLd" || key == "PlLd" {
+            } else if matches!(key.as_str(), "SoLd" | "SoLE" | "PlLd" | "plLd") {
                 has_smart_object = true;
             } else if key == "SoCo" || key == "GdFl" || key == "PtFl" {
                 has_fill = true;
@@ -1771,5 +1813,20 @@ fn map_blend_checked(key: &str) -> (BlendMode, bool) {
         "smud" => (BlendMode::Exclusion, true),
         "lddg" => (BlendMode::Add, true),
         _ => (BlendMode::Normal, false),
+    }
+}
+
+#[cfg(test)]
+mod zip_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn source_plane_sides_use_canvas_budget() {
+        let limit = i64::from(MAX_CANVAS_SIDE);
+        for predicted in [false, true] {
+            assert!(ZipStream::new(0, 0, limit, limit, predicted).is_ok());
+            assert!(ZipStream::new(0, 0, limit + 1, 1, predicted).is_err());
+            assert!(ZipStream::new(0, 0, 1, limit + 1, predicted).is_err());
+        }
     }
 }

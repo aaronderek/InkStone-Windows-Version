@@ -267,6 +267,47 @@ pub unsafe extern "C" fn inkstone_library_import_project(
     })
 }
 
+/// Creates a new gallery entry from a native checkpoint and switches the engine to that entry.
+///
+/// # Safety
+/// Both handles must be live. The path and optional title must be NUL-terminated UTF-8 strings.
+/// The output pointer must be writable for one `InkUuid`.
+#[no_mangle]
+pub unsafe extern "C" fn inkstone_library_import_recovery(
+    lib: *mut InkLibrary,
+    engine: *mut InkEngine,
+    utf8_file_path: *const c_char,
+    utf8_title: *const c_char,
+    locked: InkBool,
+    out_project_id: *mut InkUuid,
+) -> InkStatus {
+    ffi_guard(|| {
+        if out_project_id.is_null() {
+            return Err(InkError::NullPointer("out_project_id".into()));
+        }
+        *out_project_id = InkUuid::ZERO;
+        if lib.is_null() || engine.is_null() {
+            return Err(InkError::NullPointer("lib or engine".into()));
+        }
+        let path = Path::new(cstr_to_str(utf8_file_path, "utf8_file_path")?);
+        let title = opt_cstr_to_str(utf8_title)?
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or("未命名恢复画稿");
+        let doc = inkstone_io::read_inkstone(path)?;
+        let mut eng = (*engine).inner.lock();
+        let painting = Engine::painting_from_io_document(eng.gpu.as_ref(), &doc)?;
+        let (rgba, width, height) =
+            Engine::render_painting_preview(eng.gpu.clone(), painting.clone(), 512)?;
+        let cover = encode_png_bytes(&rgba, width, height, 144).ok();
+        let project = (*lib).lib.create_project_with_lock(
+            title, &doc, None, cover.as_deref(), locked != 0,
+        )?;
+        eng.replace(painting, true);
+        *out_project_id = InkUuid::from_uuid(project.id);
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn inkstone_library_open_project(
     lib: *const InkLibrary,

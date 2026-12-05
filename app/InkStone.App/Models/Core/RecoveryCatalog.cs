@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using InkStone.App.Native;
 
 namespace InkStone.App.Models;
 
@@ -113,214 +114,172 @@ public static class RecoveryCatalog
         if (string.IsNullOrWhiteSpace(checkpointPath))
             return;
 
-        TryDeleteFile(checkpointPath);
-        TryDeleteFile(GetMetadataPath(checkpointPath));
+        TryDeleteCheckpoint(checkpointPath);
     }
 
-    /// <summary>
-    /// Scans <paramref name="recoveryDirectory"/> for valid <c>.inkstone</c> checkpoints,
-    /// cleans up zero-byte / invalid-header files, orphaned <c>.meta.json</c> sidecars, stale
-    /// temp files, checkpoints older than <paramref name="maxAge"/>, and excess checkpoints beyond
-    /// <paramref name="maxRetained"/>. Returns surviving valid entries sorted newest-first.
-    /// </summary>
-    public static IReadOnlyList<DiscoveredRecoveryEntry> DiscoverAndPrune(
-        string recoveryDirectory,
-        DateTimeOffset nowUtc,
-        TimeSpan? maxAge = null,
-        int maxRetained = DefaultMaxRetained)
+    internal static void WriteValidatedCopy(string source, string destination)
     {
-        if (string.IsNullOrWhiteSpace(recoveryDirectory) || !Directory.Exists(recoveryDirectory))
-            return [];
-
-        TimeSpan effectiveMaxAge = maxAge ?? DefaultMaxAge;
-        int effectiveMaxRetained = Math.Max(1, maxRetained);
-
-        var validEntries = new List<(DiscoveredRecoveryEntry Entry, DateTime FileMtimeUtc)>();
-        var survivingMetaPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        string[] checkpointFiles;
+        string fullDestination = Path.GetFullPath(destination);
+        string temporary = Path.Combine(Path.GetDirectoryName(fullDestination)!, $".{Guid.NewGuid():N}.inkstone");
         try
         {
-            checkpointFiles = Directory.GetFiles(recoveryDirectory, "*" + CheckpointExtension, SearchOption.TopDirectoryOnly);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-
-        foreach (string checkpointPath in checkpointFiles)
-        {
-            string metaPath = GetMetadataPath(checkpointPath);
-            FileInfo info;
+            using (var input = File.OpenRead(source))
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output);
+                output.Flush(flushToDisk: true);
+            }
+            nint engine = InkStoneNative.inkstone_engine_create(1, 1, 144, InkColorSpace.SRgb, 0);
+            if (engine == 0) throw new IOException("无法启动恢复画稿验证。");
             try
             {
-                info = new FileInfo(checkpointPath);
-                if (!info.Exists)
-                    continue;
+                if (InkStoneNative.inkstone_doc_open(engine, temporary) != InkStatus.Ok)
+                    throw new IOException("恢复副本无法通过画稿格式验证。");
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                continue;
-            }
-
-            if (info.Length < MagicLength || !HasValidInkstoneHeader(checkpointPath))
-            {
-                DeleteCheckpointFiles(checkpointPath);
-                continue;
-            }
-
-            DateTime mtimeUtc = info.LastWriteTimeUtc;
-            DateTimeOffset mtimeOffset = new(DateTime.SpecifyKind(mtimeUtc, DateTimeKind.Utc));
-
-            string? resolvedMetaPath = null;
-            RecoveryCheckpointMetadata? metadata = null;
-            if (File.Exists(metaPath))
-            {
-                metadata = TryReadMetadata(metaPath);
-                if (metadata != null)
-                {
-                    resolvedMetaPath = metaPath;
-                }
-                else
-                {
-                    TryDeleteFile(metaPath);
-                }
-            }
-
-            if (metadata == null)
-            {
-                // Legacy v1.2.0 checkpoint without sidecar metadata.
-                metadata = new RecoveryCheckpointMetadata(
-                    ProjectId: null,
-                    FilePath: null,
-                    Title: FallbackRecoveryTitle,
-                    Width: 0,
-                    Height: 0,
-                    SavedAtUtc: mtimeOffset,
-                    WasLocked: false);
-            }
-            else if (metadata.SavedAtUtc == default)
-            {
-                metadata = metadata with { SavedAtUtc = mtimeOffset };
-            }
-
-            if (string.IsNullOrWhiteSpace(metadata.Title))
-            {
-                metadata = metadata with { Title = FallbackRecoveryTitle };
-            }
-
-            if (nowUtc - metadata.SavedAtUtc > effectiveMaxAge)
-            {
-                DeleteCheckpointFiles(checkpointPath);
-                continue;
-            }
-
-            validEntries.Add((
-                new DiscoveredRecoveryEntry(
-                    CheckpointPath: checkpointPath,
-                    MetadataPath: resolvedMetaPath,
-                    Metadata: metadata,
-                    FileSizeBytes: info.Length),
-                mtimeUtc));
-
-            if (resolvedMetaPath != null)
-            {
-                survivingMetaPaths.Add(Path.GetFullPath(resolvedMetaPath));
-            }
+            finally { InkStoneNative.inkstone_engine_destroy(engine); }
+            File.Move(temporary, fullDestination, overwrite: true);
         }
-
-        // Sort newest-first before applying retention cap.
-        validEntries.Sort((a, b) =>
-        {
-            int cmp = b.Entry.Metadata.SavedAtUtc.CompareTo(a.Entry.Metadata.SavedAtUtc);
-            if (cmp != 0) return cmp;
-            cmp = b.FileMtimeUtc.CompareTo(a.FileMtimeUtc);
-            if (cmp != 0) return cmp;
-            return string.Compare(b.Entry.CheckpointPath, a.Entry.CheckpointPath, StringComparison.OrdinalIgnoreCase);
-        });
-
-        var retained = new List<DiscoveredRecoveryEntry>(Math.Min(effectiveMaxRetained, validEntries.Count));
-        for (int i = 0; i < validEntries.Count; i++)
-        {
-            var entry = validEntries[i].Entry;
-            if (i < effectiveMaxRetained)
-            {
-                retained.Add(entry);
-            }
-            else
-            {
-                if (entry.MetadataPath != null)
-                    survivingMetaPaths.Remove(Path.GetFullPath(entry.MetadataPath));
-                DeleteCheckpointFiles(entry.CheckpointPath);
-            }
-        }
-
-        // Remove orphaned .meta.json files and leftover temp files.
-        CleanupOrphans(recoveryDirectory, survivingMetaPaths);
-
-        return retained;
+        finally { TryDeleteFile(temporary); }
     }
 
-    internal static bool HasValidInkstoneHeader(string path)
+    public static bool TryDeleteCheckpoint(string path)
     {
         try
         {
-            Span<byte> header = stackalloc byte[MagicLength];
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            int totalRead = 0;
-            while (totalRead < MagicLength)
+            File.Delete(path);
+            File.Delete(GetMetadataPath(path));
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    // Windows releases the exclusive claim on process death. Writers keep it from
+    // before publication until the checkpoint is retired or the session closes.
+    public static FileStream? TryClaim(string path)
+    {
+        try
+        {
+            return new FileStream(path + ".claim", FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    // null means the gallery could not establish provenance. Even a successful
+    // Vault prompt cannot authorize an operation against an unreadable index.
+    internal static bool? RequiresVault(DiscoveredRecoveryEntry entry,
+        IReadOnlyDictionary<Guid, bool>? projectLocks, Func<string, bool> isManagedPath, Func<bool> vaultPresent)
+    {
+        if (projectLocks == null) return null;
+        var meta = entry.Metadata;
+        if (entry.MetadataPath != null)
+        {
+            if (meta.WasLocked) return true;
+            if (Guid.TryParse(meta.ProjectId, out var id) && projectLocks.TryGetValue(id, out bool locked))
+                return locked;
+            if (meta.ProjectId == null && !string.IsNullOrWhiteSpace(meta.FilePath) &&
+                Path.IsPathFullyQualified(meta.FilePath) && !isManagedPath(meta.FilePath)) return false;
+        }
+        return projectLocks.Values.Any(locked => locked) || vaultPresent();
+    }
+
+    public static DiscoveredRecoveryEntry? ReadClaimedEntry(string path)
+    {
+        var info = new FileInfo(path);
+        if (!HasValidInkstoneHeader(path)) return null;
+        string metaPath = GetMetadataPath(path);
+        RecoveryCheckpointMetadata? metadata = null;
+        try
+        {
+            using var fs = File.OpenRead(metaPath);
+            if (fs.Length is > 0 and <= 65536)
             {
-                int read = fs.Read(header[totalRead..]);
-                if (read == 0)
-                    return false;
-                totalRead += read;
+                using var json = JsonDocument.Parse(fs);
+                if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                    json.RootElement.TryGetProperty("wasLocked", out var flag) &&
+                    flag.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    metadata = json.RootElement.Deserialize<RecoveryCheckpointMetadata>(MetadataJsonOptions);
             }
-            return header.SequenceEqual(MagicV1) ||
-                   header.SequenceEqual(MagicV2) ||
-                   header.SequenceEqual(MagicV3);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        catch (FileNotFoundException) { }
+        catch (JsonException) { }
+        var modified = new DateTimeOffset(info.LastWriteTimeUtc);
+        var entry = metadata ?? new(null, null, FallbackRecoveryTitle, 0, 0, modified, true);
+        if (string.IsNullOrWhiteSpace(entry.Title)) entry = entry with { Title = FallbackRecoveryTitle };
+        if (entry.SavedAtUtc == default) entry = entry with { SavedAtUtc = modified };
+        return new(path, metadata == null ? null : metaPath, entry, info.Length);
     }
 
-    private static RecoveryCheckpointMetadata? TryReadMetadata(string metaPath)
+    public static IReadOnlyList<DiscoveredRecoveryEntry> DiscoverAndPrune(
+        string recoveryDirectory, DateTimeOffset nowUtc, TimeSpan? maxAge = null,
+        int maxRetained = DefaultMaxRetained, bool skipLegacy = false)
     {
+        var entries = new List<DiscoveredRecoveryEntry>();
         try
         {
-            using var fs = new FileStream(metaPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (fs.Length is 0 or > 64 * 1024)
-                return null;
-            return JsonSerializer.Deserialize<RecoveryCheckpointMetadata>(fs, MetadataJsonOptions);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static void CleanupOrphans(string recoveryDirectory, HashSet<string> survivingMetaPaths)
-    {
-        try
-        {
-            foreach (string metaFile in Directory.GetFiles(recoveryDirectory, "*" + MetadataSuffix, SearchOption.TopDirectoryOnly))
+            foreach (var path in Directory.GetFiles(recoveryDirectory, "*" + CheckpointExtension))
             {
-                if (!survivingMetaPaths.Contains(Path.GetFullPath(metaFile)))
+                if (skipLegacy && !IsOwnedFormat(path)) continue;
+                using var claim = TryClaim(path);
+                if (claim == null) continue;
+                try
                 {
-                    TryDeleteFile(metaFile);
+                    var entry = ReadClaimedEntry(path);
+                    if (entry == null || nowUtc - entry.Metadata.SavedAtUtc > (maxAge ?? DefaultMaxAge))
+                        TryDeleteCheckpoint(path);
+                    else entries.Add(entry);
                 }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
 
-            foreach (string tmpFile in Directory.GetFiles(recoveryDirectory, "*.tmp", SearchOption.TopDirectoryOnly))
+            // Only sidecar writers create this pattern. Acquire the corresponding claim
+            // before removing an interrupted write, even if its checkpoint is still absent.
+            foreach (var temp in Directory.GetFiles(recoveryDirectory, "*.meta.json.*.tmp"))
             {
-                TryDeleteFile(tmpFile);
+                int suffix = temp.LastIndexOf(MetadataSuffix + ".", StringComparison.OrdinalIgnoreCase);
+                string path = temp[..suffix] + CheckpointExtension;
+                if (skipLegacy && !IsOwnedFormat(path)) continue;
+                using var claim = TryClaim(path);
+                if (claim != null) TryDeleteFile(temp);
+            }
+
+            foreach (var file in Directory.GetFiles(recoveryDirectory, "*" + MetadataSuffix))
+            {
+                var path = file[..^MetadataSuffix.Length] + CheckpointExtension;
+                if (skipLegacy && !IsOwnedFormat(path)) continue;
+                using var claim = TryClaim(path);
+                if (claim == null) continue;
+                try { File.GetAttributes(path); }
+                catch (FileNotFoundException) { TryDeleteFile(file); }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        var ordered = entries.OrderByDescending(e => e.Metadata.SavedAtUtc)
+            .ThenBy(e => e.CheckpointPath, StringComparer.OrdinalIgnoreCase).ToList();
+        int cap = Math.Max(1, maxRetained);
+        foreach (var excess in ordered.Skip(cap))
         {
-            // Best-effort cleanup.
+            using var claim = TryClaim(excess.CheckpointPath);
+            if (claim != null) TryDeleteCheckpoint(excess.CheckpointPath);
         }
+        return ordered.Take(cap).ToList();
+    }
+
+    internal static bool IsOwnedFormat(string path) =>
+        Path.GetFileName(path).StartsWith("owned-", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasValidInkstoneHeader(string path)
+    {
+        Span<byte> header = stackalloc byte[MagicLength];
+        using var file = File.OpenRead(path);
+        if (file.Length < MagicLength) return false;
+        file.ReadExactly(header);
+        return header.SequenceEqual(MagicV1) || header.SequenceEqual(MagicV2) || header.SequenceEqual(MagicV3);
     }
 
     private static void TryDeleteFile(string? path)

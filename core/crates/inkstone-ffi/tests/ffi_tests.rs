@@ -84,6 +84,34 @@ fn recovery_snapshot_preserves_unsaved_content_and_original() {
         assert_eq!((info.width, info.height, info.color_space), (64, 96, 1));
         assert_eq!(info.active_layer_id, layer);
         assert_eq!(info.is_dirty, INK_TRUE);
+        let root = CString::new(dir.join("library").to_str().unwrap()).unwrap();
+        let lib = inkstone_library_open(root.as_ptr());
+        assert!(!lib.is_null());
+        let mut id = InkUuid::ZERO;
+        let title = CString::new("春日写生").unwrap();
+        assert_eq!(inkstone_library_import_recovery(lib, replacement, checkpoint.as_ptr(), title.as_ptr(), INK_TRUE, &mut id), INK_OK);
+        assert_ne!(id, InkUuid::ZERO);
+        assert_eq!(inkstone_doc_get_info(replacement, &mut info), INK_OK);
+        assert_eq!(info.active_layer_id, layer);
+        assert_eq!(info.is_dirty, INK_FALSE);
+        inkstone_library_destroy(lib);
+        let lib = inkstone_library_open(root.as_ptr());
+        assert!(!lib.is_null());
+        let mut listing = ptr::null_mut();
+        assert_eq!(inkstone_library_list_json(lib, ptr::null(), INK_TRUE, InkUuid::ZERO, &mut listing), INK_OK);
+        let items: serde_json::Value = serde_json::from_str(&take_c_string(listing)).unwrap();
+        assert_eq!(items.as_array().unwrap().len(), 1);
+        let project = &items[0]["project"];
+        assert_eq!(project["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap(), id.to_uuid());
+        assert_eq!(project["is_locked"], true);
+        assert_eq!(project["title"], "春日写生");
+        assert!(project["stack_id"].is_null());
+        let invalid = dir.join("text.inkstone");
+        std::fs::write(&invalid, b"plain text").unwrap();
+        let invalid = CString::new(invalid.to_str().unwrap()).unwrap();
+        assert_ne!(inkstone_library_import_recovery(lib, replacement, invalid.as_ptr(), ptr::null(), INK_FALSE, &mut id), INK_OK);
+        assert_eq!(id, InkUuid::ZERO);
+        inkstone_library_destroy(lib);
         assert_eq!(original_bytes, std::fs::read(&original).unwrap());
         inkstone_engine_destroy(replacement);
     }
@@ -518,7 +546,7 @@ fn ffi_library_stacks_presets_and_workspace_persistence() {
 
 #[test]
 fn ffi_v1_2_0_abi_v4_eraser_eyedropper_bucket_clear_gradient_visibility() {
-    assert_eq!(inkstone_abi_version(), 4);
+    assert!(inkstone_abi_version() >= 4);
     unsafe {
         let eng = inkstone_engine_create(512, 256, 144, 0, INK_TRUE);
         assert!(!eng.is_null());
@@ -953,6 +981,9 @@ fn ffi_v1_2_1_selection_refine_and_library_import_notification_forwarding() {
         assert_eq!(inkstone_selection_refine(ptr::null_mut(), 4, 2.0), INK_ERR_NULL_POINTER);
         assert_eq!(inkstone_selection_refine(eng, 0, -1.0), INK_ERR_INVALID_ARG);
         assert_eq!(inkstone_selection_refine(eng, 0, f32::NAN), INK_ERR_INVALID_ARG);
+        assert_eq!(inkstone_selection_refine(eng, 65, 0.0), INK_ERR_INVALID_ARG);
+        assert_eq!(inkstone_selection_refine(eng, -65, 0.0), INK_ERR_INVALID_ARG);
+        assert_eq!(inkstone_selection_refine(eng, 0, 65.0), INK_ERR_INVALID_ARG);
         assert_eq!(inkstone_selection_refine(eng, 5, 2.0), INK_OK);
 
         let mut after = InkRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };

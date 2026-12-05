@@ -125,10 +125,9 @@ public sealed partial class ReferenceImageWindow : Window
 
     private void Pin_Click(object sender, RoutedEventArgs e)
     {
-        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
         bool pinned = PinButton.IsChecked == true;
         _isPinned = pinned;
-        presenter.IsAlwaysOnTop = pinned;
+        TopmostWindowRegistry.ApplyPinPreference(AppWindow);
         PinFill.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
         ToolTipService.SetToolTip(PinButton, pinned ? "取消置顶" : "置顶参考图");
     }

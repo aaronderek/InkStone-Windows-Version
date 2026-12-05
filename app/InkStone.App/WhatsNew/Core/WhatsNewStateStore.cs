@@ -1,6 +1,9 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace InkStone.App.WhatsNew;
 
@@ -23,6 +26,13 @@ public interface IWhatsNewStateStore
     void Reset();
 
     WhatsNewPersistedState ReadState() => new(ReadLastSeenVersion(), false);
+
+    WhatsNewPersistedState UpdateState(WhatsNewPersistedState cached, Func<WhatsNewPersistedState, WhatsNewPersistedState> update)
+    {
+        var updated = update(cached);
+        WriteState(updated);
+        return updated;
+    }
 
     void WriteState(WhatsNewPersistedState state)
     {
@@ -81,6 +91,7 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
     public const string FileName = "whats_new_state.json";
 
     private readonly string _directory;
+    private readonly string _mutexName;
 
     public string FilePath { get; }
 
@@ -103,6 +114,8 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
     {
         _directory = Path.GetFullPath(string.IsNullOrWhiteSpace(dataRoot) ? DefaultDataRoot : dataRoot);
         FilePath = Path.Combine(_directory, FileName);
+        _mutexName = @"Local\InkStone.WhatsNew." +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(FilePath.ToUpperInvariant())));
     }
 
     public string? ReadLastSeenVersion() => ReadState().LastSeenVersion;
@@ -111,7 +124,6 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
     {
         try
         {
-            if (!File.Exists(FilePath)) return new(null, false);
             using var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (stream.Length is 0 or > 16 * 1024) return new(null, false);
             using var doc = JsonDocument.Parse(stream);
@@ -131,7 +143,7 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
 
             return new(version, autoPresentDisabled);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
         {
             return new(null, false);
         }
@@ -140,13 +152,37 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
     public void WriteLastSeenVersion(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        var current = ReadState();
-        WriteState(new WhatsNewPersistedState(version.Trim(), current.AutoPresentDisabled));
+        UpdateFile(current => current with { LastSeenVersion = version.Trim() });
     }
+
+    public WhatsNewPersistedState UpdateState(WhatsNewPersistedState cached, Func<WhatsNewPersistedState, WhatsNewPersistedState> update) =>
+        UpdateFile(update);
+
+    private WhatsNewPersistedState UpdateFile(Func<WhatsNewPersistedState, WhatsNewPersistedState> update) =>
+        WithWriteLock(() =>
+        {
+            var updated = update(ReadState());
+            WriteAtomic(updated);
+            return updated;
+        });
 
     public void WriteState(WhatsNewPersistedState state)
     {
         ArgumentNullException.ThrowIfNull(state);
+        WithWriteLock(() => { WriteAtomic(state); return true; });
+    }
+
+    private T WithWriteLock<T>(Func<T> action)
+    {
+        using var mutex = new Mutex(false, _mutexName);
+        try { mutex.WaitOne(); }
+        catch (AbandonedMutexException) { }
+        try { return action(); }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    private void WriteAtomic(WhatsNewPersistedState state)
+    {
         Directory.CreateDirectory(_directory);
 
         string? normalizedVersion = string.IsNullOrWhiteSpace(state.LastSeenVersion)
@@ -191,7 +227,7 @@ public sealed class FileWhatsNewStateStore : IWhatsNewStateStore
     {
         try
         {
-            if (File.Exists(FilePath)) File.Delete(FilePath);
+            WithWriteLock(() => { File.Delete(FilePath); return true; });
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

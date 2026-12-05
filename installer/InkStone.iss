@@ -28,6 +28,7 @@ WizardImageFile=Assets\WizardImage.bmp,Assets\WizardImage-125.bmp,Assets\WizardI
 WizardSmallImageFile=Assets\WizardSmallImage.bmp,Assets\WizardSmallImage-125.bmp,Assets\WizardSmallImage-150.bmp,Assets\WizardSmallImage-200.bmp
 ShowLanguageDialog=no
 LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
 Compression=lzma2
 SolidCompression=yes
 OutputDir={#OutputDir}
@@ -38,8 +39,8 @@ VersionInfoCompany=TigerMaxxin
 VersionInfoCopyright=© TigerMaxxin 2026
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [CustomMessages]
 chinesesimplified.DataPreservedNotice=InkStone Windows Version 已卸载。%n%n您的作品库、自定义笔刷与快捷键设置已保留在以下目录中，不会被自动删除：%n%1%n%n如需彻底清理个人数据，可手动删除该文件夹。

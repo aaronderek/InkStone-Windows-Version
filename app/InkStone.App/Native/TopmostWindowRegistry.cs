@@ -30,6 +30,8 @@ internal static class TopmostWindowRegistry
 
     public static IDisposable SuspendTopmost() => Coordinator.Suspend();
 
+    public static void ApplyPinPreference(AppWindow appWindow) => Coordinator.ApplyPinPreference(appWindow);
+
     private static void SetTopmost(AppWindow appWindow, bool topmost)
     {
         try

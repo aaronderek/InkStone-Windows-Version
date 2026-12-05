@@ -84,6 +84,7 @@ public sealed unsafe partial class InkStoneSession : IDisposable
             {
                 ForgetCheckpoint();
             }
+            _checkpointClaim?.Dispose();
             _galleryMutex.Dispose();
         }
     }

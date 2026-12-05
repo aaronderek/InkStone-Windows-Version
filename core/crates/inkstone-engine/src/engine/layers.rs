@@ -564,19 +564,10 @@ impl<G: GpuBackend> Engine<G> {
         };
         let before = self.snapshot();
         let mut cost = plane.tiles.len();
-        if applying {
-            if layer.info.kind == LayerKind::Group {
-                let children = layer.info.children.clone();
-                let name = layer.info.name.clone();
-                layer.tiles = self.rasterized(&children, &name, false, &[])?.tiles;
-                let descendants = self.doc.descendants(id);
-                for child in descendants.into_iter().skip(1) {
-                    self.doc.layers.remove(&child);
-                }
-                layer.info.children.clear();
-                layer.info.kind = LayerKind::Paint;
-                layer.info.pass_through = false;
-            }
+        if applying && layer.info.kind == LayerKind::Group {
+            layer = self.rasterize_group(id)?;
+        }
+        if applying && layer.layer_mask.is_some() {
             let mut batch = self.gpu.begin_batch()?;
             let mut baked: HashMap<(u64, u64), G::Texture> = HashMap::new();
             let old_tiles: Vec<(TileKey, G::Texture)> =
@@ -606,6 +597,11 @@ impl<G: GpuBackend> Engine<G> {
                 }
             }
             self.gpu.submit_batch(batch)?;
+        }
+        if applying && self.doc.layers[&id].info.kind == LayerKind::Group {
+            for child in self.doc.descendants(id).into_iter().skip(1) {
+                self.doc.layers.remove(&child);
+            }
         }
         layer.layer_mask = None;
         self.doc.layers.insert(id, layer);
@@ -735,6 +731,61 @@ impl<G: GpuBackend> Engine<G> {
     // Merge Down / Merge Group / Merge Visible (exact port of Merge.swift)
     // -------------------------------------------------------------------------
 
+    fn group_passes_backdrop(&self, id: Uuid) -> bool {
+        let info = &self.doc.layers[&id].info;
+        if info.kind != LayerKind::Group || !info.pass_through || info.clipped {
+            return false;
+        }
+        let siblings = self.doc.children(self.doc.parent(id));
+        !siblings
+            .iter()
+            .skip_while(|&&x| x != id)
+            .skip(1)
+            .map(|x| &self.doc.layers[x].info)
+            .take_while(|l| l.clipped)
+            .any(|l| l.visible)
+    }
+
+    fn backdrop_below(&self, id: Uuid) -> Vec<Uuid> {
+        let parent = self.doc.parent(id);
+        // A pass-through ancestor supplies the backdrop it received, before its
+        // own opacity and mask are mixed. Isolated groups start on transparent.
+        let mut backdrop = parent
+            .filter(|&p| self.group_passes_backdrop(p))
+            .map(|p| self.backdrop_below(p))
+            .unwrap_or_default();
+        let siblings = self.doc.children(parent);
+        let lower_layers = siblings.into_iter().take_while(|&x| x != id);
+        backdrop.extend(lower_layers.skip_while(|x| self.doc.layers[x].info.clipped));
+        backdrop
+    }
+
+    fn rasterize_group(&mut self, id: Uuid) -> InkResult<Layer<G::Texture>> {
+        let info = self.doc.layers[&id].info.clone();
+        let mut merged = if self.group_passes_backdrop(id) {
+            let backdrop = self.backdrop_below(id);
+            // Include the group's mask and opacity in its real backdrop mix.
+            // Hidden groups retain their appearance when shown again.
+            self.doc.layers.get_mut(&id).unwrap().info.visible = true;
+            let result = self.rasterized_against(&[id], &info.name, false, &backdrop, true);
+            self.doc.layers.get_mut(&id).unwrap().info.visible = info.visible;
+            let mut layer = result?;
+            layer.info = info;
+            layer.info.opacity = 1.0;
+            layer.info.blend = Blend::Normal;
+            layer
+        } else {
+            let mut layer = self.rasterized(&info.children, &info.name, false, &[])?;
+            layer.info = info;
+            layer.layer_mask = self.doc.layers[&id].layer_mask.clone();
+            layer
+        };
+        merged.info.kind = LayerKind::Paint;
+        merged.info.pass_through = false;
+        merged.info.children.clear();
+        Ok(merged)
+    }
+
     pub fn rasterized(
         &mut self,
         ids: &[Uuid],
@@ -742,14 +793,27 @@ impl<G: GpuBackend> Engine<G> {
         keeping_clip_base: bool,
         blending_against_lower: &[Uuid],
     ) -> InkResult<Layer<G::Texture>> {
+        self.rasterized_against(ids, name, keeping_clip_base, blending_against_lower, false)
+    }
+
+    fn rasterized_against(
+        &mut self,
+        ids: &[Uuid],
+        name: &str,
+        keeping_clip_base: bool,
+        blending_against_lower: &[Uuid],
+        verify_backdrop: bool,
+    ) -> InkResult<Layer<G::Texture>> {
         self.preview_blend(None, None);
         let mut result = Layer::new(LayerInfo::new(name, LayerKind::Paint));
         let mut batch = self.gpu.begin_batch()?;
 
+        let mut comparisons = Vec::new();
         let draw_into = |engine: &mut Engine<G>,
                          batch: &mut G::Batch,
                          key: TileKey,
-                         tile: &G::Texture|
+                         tile: &G::Texture,
+                         comparisons: &mut Vec<(G::Texture, G::Texture)>|
          -> InkResult<()> {
             engine.gpu.fill_tex(batch, tile, [0.0; 4]);
             engine.scratch_index = 0;
@@ -775,13 +839,21 @@ impl<G: GpuBackend> Engine<G> {
                         &backdrop,
                         &appearance,
                     );
+                    if verify_backdrop {
+                        let expected = engine.gpu.alloc_tile()?;
+                        let flattened = engine.gpu.alloc_tile()?;
+                        engine.gpu.copy_full_tile(batch, &appearance, &expected);
+                        engine.gpu.copy_full_tile(batch, &backdrop, &flattened);
+                        engine.gpu.dispatch_composite(batch, &flattened, tile, [1.0, 0.0, 0.0, 0.0]);
+                        comparisons.push((expected, flattened));
+                    }
                 }
             }
             Ok(())
         };
 
         let background = self.gpu.alloc_tile()?;
-        draw_into(self, &mut batch, TileKey::new(-1, -1), &background)?;
+        draw_into(self, &mut batch, TileKey::new(-1, -1), &background, &mut comparisons)?;
 
         let footprint: &[Uuid] = if keeping_clip_base {
             &ids[..ids.len().min(1)]
@@ -789,19 +861,37 @@ impl<G: GpuBackend> Engine<G> {
             ids
         };
         let mut occupied = HashSet::new();
+        let mut has_paper = false;
         for &root_id in footprint {
             for desc_id in self.doc.descendants(root_id) {
                 if let Some(layer) = self.doc.layers.get(&desc_id) {
                     occupied.extend(layer.occupied_keys());
+                    has_paper |= layer.info.kind == LayerKind::Paper;
+                }
+            }
+        }
+        // Paper contributes outside its stored tiles. A varying backdrop can
+        // therefore also produce exceptions to the group's uniform ground tile.
+        if has_paper {
+            for &root_id in blending_against_lower {
+                for id in self.doc.descendants(root_id) {
+                    occupied.extend(self.doc.layers[&id].occupied_keys());
                 }
             }
         }
         for key in occupied {
             let tile = self.gpu.alloc_tile()?;
-            draw_into(self, &mut batch, key, &tile)?;
+            draw_into(self, &mut batch, key, &tile, &mut comparisons)?;
             result.tiles.insert(key, tile);
+            if comparisons.len() >= 32 {
+                self.gpu.submit_and_wait(batch)?;
+                self.verify_rasterized_tiles(&comparisons)?;
+                comparisons.clear();
+                batch = self.gpu.begin_batch()?;
+            }
         }
         self.gpu.submit_and_wait(batch)?;
+        self.verify_rasterized_tiles(&comparisons)?;
 
         let px = self.gpu.readback_pixel_rgba8(&background, 0, 0)?;
         if px[3] > 0 {
@@ -810,6 +900,15 @@ impl<G: GpuBackend> Engine<G> {
             }
         }
         Ok(result)
+    }
+
+    fn verify_rasterized_tiles(&self, pairs: &[(G::Texture, G::Texture)]) -> InkResult<()> {
+        if !pairs.is_empty() && self.gpu.compare_liquify_tiles(pairs)?.into_iter().any(|v| v) {
+            return Err(InkError::Unsupported(
+                "单独合并会改变穿透效果的像素。请保留此图层组，或使用“合并可见图层”将背景一起合并。".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn merge_down(&mut self) -> InkResult<()> {
@@ -848,7 +947,10 @@ impl<G: GpuBackend> Engine<G> {
         let has_lower_layer = lower_layer
             .map(|l| l.kind != LayerKind::Paper && l.visible)
             .unwrap_or(false);
-        let clipping_only = info.clipped || (!has_lower_layer && end > index + 1);
+        let has_visible_clips = siblings[index + 1..end]
+            .iter()
+            .any(|id| self.doc.layers[id].info.visible);
+        let clipping_only = info.clipped || (!has_lower_layer && has_visible_clips);
         let start = if clipping_only && !info.clipped {
             Some(index)
         } else {
@@ -892,21 +994,24 @@ impl<G: GpuBackend> Engine<G> {
                     .iter()
                     .any(|&c| has_non_normal_blend(doc, c))
         }
-        let uses_backdrop = !clipping_only
-            && ids.iter().any(|&id| {
+        let verify_backdrop = parent.is_some_and(|p| self.group_passes_backdrop(p))
+            || ids.iter().any(|&id| self.group_passes_backdrop(id));
+        let uses_backdrop = verify_backdrop || ids.iter().any(|&id| {
                 self.doc
                     .layers
                     .get(&id)
                     .map(|l| !l.info.clipped && has_non_normal_blend(&self.doc, id))
                     .unwrap_or(false)
             });
-        let backdrop: Vec<Uuid> = if uses_backdrop {
-            siblings[..start].to_vec()
+        let backdrop = if !clipping_only && uses_backdrop {
+            self.backdrop_below(base.id)
         } else {
             Vec::new()
         };
 
-        let mut merged = self.rasterized(&ids, &base.name, clipping_only, &backdrop)?;
+        let mut merged = self.rasterized_against(
+            &ids, &base.name, clipping_only, &backdrop, verify_backdrop,
+        )?;
         merged.info = base.clone();
         merged.info.kind = LayerKind::Paint;
         merged.info.pass_through = false;
@@ -956,12 +1061,8 @@ impl<G: GpuBackend> Engine<G> {
             self.push_message("请选择要合并的图层组");
             return Ok(());
         }
-        let mut merged = self.rasterized(&info.children, &info.name, false, &[])?;
-        merged.info = info.clone();
-        merged.layer_mask = self.doc.layers.get(&id).and_then(|l| l.layer_mask.clone());
-        merged.info.kind = LayerKind::Paint;
-        merged.info.pass_through = false;
-        merged.info.children.clear();
+        let merged = self.rasterize_group(id)?;
+        let keeps_mask = merged.layer_mask.is_some();
         let removed: Vec<Uuid> = info
             .children
             .iter()
@@ -972,7 +1073,14 @@ impl<G: GpuBackend> Engine<G> {
                 painting.layers.remove(&child);
             }
             painting.layers.insert(id, merged);
-        })
+            if !keeps_mask {
+                painting.mask_target = None;
+            }
+        })?;
+        if !keeps_mask {
+            self.solo_mask = false;
+        }
+        Ok(())
     }
 
     pub fn merge_visible(&mut self) -> InkResult<()> {

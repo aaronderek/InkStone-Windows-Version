@@ -1823,13 +1823,16 @@ impl<G: GpuBackend> Engine<G> {
             }
             let mark = self.scratch_index;
             if !base.clipped {
+                let has_visible_clips = ids[i + 1..end].iter().any(|id| {
+                    self.doc.layers.get(id).is_some_and(|layer| layer.info.visible)
+                });
                 let previewing_isolated = matches!(
                     self.blend_preview,
                     Some((lid, mode)) if lid == base_id && mode != Blend::Normal
                 );
                 if base.kind == LayerKind::Group
                     && base.pass_through
-                    && end == i + 1
+                    && !has_visible_clips
                     && !previewing_isolated
                 {
                     if let Some(layer) = self.doc.layers.get(&base_id).cloned() {
@@ -1900,7 +1903,7 @@ impl<G: GpuBackend> Engine<G> {
                         }
                     }
                 } else if let Some(src) = self.content(base_id, key, batch, replacing)? {
-                    if end == i + 1 {
+                    if !has_visible_clips {
                         self.composite_layer(dst, &src, &base, batch, false);
                     } else {
                         let combined = self.temp_tile()?;

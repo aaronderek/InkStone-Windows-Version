@@ -490,7 +490,7 @@ public sealed partial class MainWindow : Window
 
         // Wait until first frame settles before displaying the recovery prompt.
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () => tcs.TrySetResult());
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () => tcs.TrySetResult())) return;
         await tcs.Task;
         if (_windowClosed || WindowRootGrid.XamlRoot == null) return;
 
@@ -544,7 +544,7 @@ public sealed partial class MainWindow : Window
                 Title = "恢复未保存的画稿？",
                 Content = contentPanel,
                 PrimaryButtonText = "恢复画稿",
-                SecondaryButtonText = "丢弃并清理",
+                SecondaryButtonText = entries.Count > 1 ? "丢弃全部副本" : "丢弃副本",
                 CloseButtonText = "稍后决定",
                 DefaultButton = ContentDialogButton.Primary,
             };
@@ -559,51 +559,22 @@ public sealed partial class MainWindow : Window
 
             if (choseSaveCopy)
             {
-                if (isLocked && !await ViewModel.VerifyRecoveryAccessAsync(latest, "另存这幅上锁的恢复画稿"))
-                {
-                    ViewModel.RaiseNotification("未通过保险箱验证，已保留恢复副本。");
-                    return;
-                }
-                if (_windowClosed) return;
-
-                string suggestedName = isLocked ? "恢复画稿" : latest.Metadata.Title;
-                var picker = new FileSavePicker { SuggestedFileName = suggestedName };
-                picker.FileTypeChoices.Add("砚绘画稿 (.inkstone)", [".inkstone"]);
-                var file = await ModalPickerHost.PickSaveFileAsync(picker, fallback: this);
-                if (file == null || _windowClosed) return;
-
-                if (ViewModel.SaveRecoveryEntryCopy(latest, file.Path) && entries.Count > 1)
-                {
-                    ViewModel.DiscardRecoveryEntries(entries.Skip(1).Where(e => !ViewModel.IsRecoveryEntryLocked(e)));
-                }
+                string? destination = await ModalPickerHost.PickRecoveryCopyPathAsync(this);
+                if (destination == null || _windowClosed) return;
+                await ViewModel.SaveRecoveryEntryCopyAsync(latest, destination);
                 return;
             }
 
             if (decision == ContentDialogResult.Primary)
             {
-                if (isLocked && !await ViewModel.VerifyRecoveryAccessAsync(latest, "恢复这幅上锁的未保存画稿"))
-                {
-                    ViewModel.RaiseNotification("未通过保险箱验证，已保留恢复副本。");
-                    return;
-                }
-                if (_windowClosed) return;
-                if (ViewModel.RestoreRecoveryEntry(latest) && entries.Count > 1)
-                {
-                    ViewModel.DiscardRecoveryEntries(entries.Skip(1).Where(e => !ViewModel.IsRecoveryEntryLocked(e)));
-                }
+                await ViewModel.RestoreRecoveryEntryAsync(latest);
                 return;
             }
 
             if (decision == ContentDialogResult.Secondary)
             {
-                if (anyLocked && !await ViewModel.VerifyLockedRecoveryActionAsync("清理受作品库保险箱保护的恢复副本"))
-                {
-                    ViewModel.RaiseNotification("未通过保险箱验证，已保留恢复副本。");
-                    return;
-                }
-                if (_windowClosed) return;
-                ViewModel.DiscardRecoveryEntries(entries);
-                ViewModel.RaiseNotification("已清理未保存的恢复副本。");
+                if (await ViewModel.DiscardRecoveryEntriesAsync(entries))
+                    ViewModel.RaiseNotification("已清理未保存的恢复副本。");
                 return;
             }
 

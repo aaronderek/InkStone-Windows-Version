@@ -4,12 +4,12 @@ using System.Runtime.InteropServices;
 namespace InkStone.App.Native;
 
 /// <summary>
-/// Flat C99 P/Invoke bindings matching core/crates/inkstone-ffi/include/inkstone_core.h (ABI v4).
+/// Flat C99 P/Invoke bindings matching core/crates/inkstone-ffi/include/inkstone_core.h (ABI v5).
 /// </summary>
 public static unsafe partial class InkStoneNative
 {
     public const string DllName = "inkstone_core.dll";
-    public const uint ExpectedAbiVersion = 4;
+    public const uint ExpectedAbiVersion = 5;
 
     // 1. ABI Version, Errors & Memory Deallocation
     [LibraryImport(DllName)]
@@ -640,6 +640,10 @@ public static unsafe partial class InkStoneNative
         string utf8FilePath,
         InkUuid stackIdOrZero,
         out InkUuid outProjectId);
+
+    [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial InkStatus inkstone_library_import_recovery(
+        nint lib, nint engine, string utf8FilePath, string utf8Title, byte locked, out InkUuid outProjectId);
 
     [LibraryImport(DllName)]
     public static partial InkStatus inkstone_library_open_project(nint lib, nint engine, InkUuid projectId);

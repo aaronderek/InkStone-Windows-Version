@@ -125,10 +125,8 @@ impl Drop for ExportTempGuard {
 /// (`width * band_height * 4` bytes) with premultiplied RGBA8 pixels for rows
 /// `y_start .. y_start + band_height`.
 ///
-/// Memory footprint:
-/// - **PNG, TIFF, BMP, JPEG**: genuinely streamed in O(`width * 256`) RAM (~8.5 MiB at 8192²).
-/// - **WebP**: lossless VP8L (`image-webp`) requires a full-canvas RGBA buffer plus internal
-///   encoder scratch (~2× canvas RAM, ~512 MiB at 8192²); allocated fallibly to avoid OOM aborts.
+/// PNG, TIFF, BMP and JPEG consume bands of at most 256 rows. Lossless WebP takes a contiguous
+/// RGBA frame (256 MiB at 8192²), plus the encoder's working copy and scratch buffers.
 pub fn export_banded(
     path: &Path,
     width: u32,
@@ -578,9 +576,8 @@ fn export_webp_banded<W: Write>(
     icc: Vec<u8>,
     read_band: &mut impl FnMut(u32, u32, &mut [u8]) -> IoResult<()>,
 ) -> IoResult<()> {
-    // Lossless VP8L (`image-webp` 0.2) requires a contiguous full-canvas input buffer plus an
-    // internal working copy (~2× canvas RAM). Allocate fallibly so memory exhaustion returns an
-    // error instead of aborting.
+    // We can report a failed reservation for the input frame. image-webp manages its own
+    // working copy and subsequent allocations during encode.
     let total_bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))

@@ -8,10 +8,10 @@ namespace InkStone.Tests;
 public sealed unsafe class FfiContractTests
 {
     [TestMethod]
-    public void NativeAbiVersion_MatchesExpectedVersion4()
+    public void NativeAbiVersion_MatchesRecoveryImportContract()
     {
         uint actual = InkStoneNative.inkstone_abi_version();
-        Assert.AreEqual(4u, actual);
+        Assert.AreEqual(5u, actual);
         Assert.AreEqual(InkStoneNative.ExpectedAbiVersion, actual);
     }
 

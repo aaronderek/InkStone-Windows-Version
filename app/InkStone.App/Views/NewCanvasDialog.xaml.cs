@@ -237,8 +237,8 @@ public sealed partial class NewCanvasDialog : ContentDialog
     private void ValidateAndUpdateReadout()
     {
         var (pw, ph, pd) = ParseInputs();
-        bool sizeValid = pw is >= 1 and <= MaxCanvasSide && ph is >= 1 and <= MaxCanvasSide;
-        bool dpiValid = pd is >= 1 and <= MaxDpi;
+        bool sizeValid = _editPropertiesMode || (pw is >= 1 and <= MaxCanvasSide && ph is >= 1 and <= MaxCanvasSide);
+        bool dpiValid = _editPropertiesMode || pd is >= 1 and <= MaxDpi;
 
         if (!sizeValid)
         {

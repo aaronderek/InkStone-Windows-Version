@@ -304,6 +304,18 @@ impl ProjectLibrary {
         stack_id: Option<Uuid>,
         thumbnail_png: Option<&[u8]>,
     ) -> IoResult<LibraryProject> {
+        self.create_project_with_lock(title, doc, stack_id, thumbnail_png, false)
+    }
+
+    /// Includes the initial lock flag in both the crash receipt and the index commit.
+    pub fn create_project_with_lock(
+        &self,
+        title: &str,
+        doc: &PaintingDocument,
+        stack_id: Option<Uuid>,
+        thumbnail_png: Option<&[u8]>,
+        is_locked: bool,
+    ) -> IoResult<LibraryProject> {
         let id = Uuid::new_v4();
         let id_str = id
             .as_hyphenated()
@@ -328,7 +340,7 @@ impl ProjectLibrary {
             created_at: now,
             modified_at: now,
             stack_id: resolved_stack,
-            is_locked: false,
+            is_locked,
             file_size_bytes: 0,
         };
 
@@ -776,6 +788,10 @@ impl ProjectLibrary {
         if let Err(e) = self.write_index(&state) {
             state.projects.pop();
             state.stacks = prev_stacks;
+            // The caller received a failure. Do not replay this transaction on restart.
+            let _ = fs::remove_file(&receipt);
+            let _ = fs::remove_file(self.projects_dir.join(&entry.file_name));
+            let _ = fs::remove_file(self.thumbs_dir.join(&entry.thumb_file_name));
             return Err(e);
         }
         drop(state);

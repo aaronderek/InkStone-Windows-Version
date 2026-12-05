@@ -23,6 +23,8 @@ jobs:
         shell: pwsh
     env:
       INKSTONE_USE_WARP: '1'
+      # Concurrent D3D12 devices in the Rust test harness can crash WARP on the runner.
+      RUST_TEST_THREADS: '1'
 
     steps:
       - name: Checkout repository

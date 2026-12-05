@@ -78,4 +78,19 @@ internal static class ModalPickerHost
             InitializeWithWindow.Initialize(picker, hwnd);
         }
     }
+
+    // Resolve only a path. Recovery authorizes and validates the document after the
+    // picker returns, before creating or replacing anything at the chosen destination.
+    public static async Task<string?> PickRecoveryCopyPathAsync(Window owner)
+    {
+        var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(owner.AppWindow.Id)
+        {
+            SuggestedFileName = "恢复画稿",
+            DefaultFileExtension = ".inkstone",
+            ShowOverwritePrompt = true,
+        };
+        picker.FileTypeChoices.Add("砚绘画稿 (.inkstone)", [".inkstone"]);
+        using var suspension = TopmostWindowRegistry.SuspendTopmost();
+        return (await picker.PickSaveFileAsync())?.Path;
+    }
 }

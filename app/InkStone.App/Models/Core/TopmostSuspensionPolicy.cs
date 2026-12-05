@@ -73,6 +73,21 @@ public sealed class TopmostSuspensionCoordinator<TKey> where TKey : notnull
         }
     }
 
+    public void ApplyPinPreference(TKey key)
+    {
+        Registration? registration;
+        lock (_sync)
+        {
+            if (!_registrations.TryGetValue(key, out registration)) return;
+            if (_suspensionDepth > 0)
+            {
+                _suspendedKeys.Add(key);
+                return;
+            }
+        }
+        SafeInvoke(() => registration.SetTopmost(registration.IsPinned()));
+    }
+
     /// <summary>
     /// Unregisters a window (typically on window close). Any pending restore for
     /// <paramref name="key"/> is cancelled automatically.

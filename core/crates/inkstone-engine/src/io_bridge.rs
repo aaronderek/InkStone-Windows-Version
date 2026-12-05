@@ -354,8 +354,8 @@ impl<G: GpuBackend> Engine<G> {
         let cs = to_io_color_space(self.doc.color_space);
 
         // Stream tile-aligned 256-row bands straight from GPU into `export_banded`.
-        // PNG, TIFF, BMP, and JPEG stay O(width * 256) RAM; lossless WebP (`image-webp`)
-        // buffers the full canvas internally (~2× canvas RAM) with fallible allocation.
+        // PNG, TIFF, BMP, and JPEG consume bands. For WebP we reserve a full RGBA input frame,
+        // and image-webp allocates its own working buffers.
         let background = self.read_merged_background()?;
         let mut work_tiles = Vec::new();
         let tile_side = TILE_SIDE as u32;

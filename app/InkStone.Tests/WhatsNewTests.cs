@@ -547,6 +547,58 @@ public sealed class WhatsNewTests
     }
 
     [TestMethod]
+    public void TwoOpenWindows_PreserveOtherWindowsOptOutAndSeenVersion()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(dir);
+            store.WriteLastSeenVersion("1.1.0");
+            var first = new WhatsNewState(store);
+            var second = new WhatsNewState(new FileWhatsNewStateStore(dir));
+
+            Assert.IsTrue(first.TrySetAutoPresentDisabled(true, out _));
+            Assert.IsTrue(second.MarkSeen("2.0.0"));
+            Assert.IsTrue(second.AutoPresentDisabled);
+            Assert.AreEqual(new WhatsNewPersistedState("2.0.0", true), store.ReadState());
+            Assert.IsTrue(first.TrySetAutoPresentDisabled(false, out _));
+            Assert.AreEqual("2.0.0", first.LastSeenVersion);
+            Assert.AreEqual(new WhatsNewPersistedState("2.0.0", false), store.ReadState());
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [TestMethod]
+    public void LockedFileAtStartup_SuppressesAutomaticPromptAndPreservesOptOutOnRetry()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var store = new FileWhatsNewStateStore(tempDir);
+            store.WriteState(new WhatsNewPersistedState("1.1.0", true));
+            WhatsNewState state;
+            using (File.Open(store.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                state = new WhatsNewState(store);
+                Assert.IsFalse(state.TryPresentIfNeeded(() => Assert.Fail("Preferences are unavailable.")));
+                Assert.IsFalse(state.MarkSeen());
+                Assert.IsFalse(state.TrySetAutoPresentDisabled(false, out string? error));
+                Assert.IsFalse(string.IsNullOrEmpty(error));
+                Assert.ThrowsExactly<IOException>(() => store.WriteLastSeenVersion("2.0.0"));
+            }
+
+            Assert.AreEqual(new WhatsNewPersistedState("1.1.0", true), store.ReadState());
+            Assert.IsFalse(state.ShouldPresent("2.0.0"));
+            Assert.IsTrue(state.MarkSeen("2.0.0"));
+            Assert.AreEqual(new WhatsNewPersistedState("2.0.0", true), store.ReadState());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void LegacyStateFile_WithoutOptOutKey_ReadsCleanly_AndForceFlagBypassesOptOutSuppression()
     {
         string tempDir = CreateTempDir();

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text;
 using InkStone.App.Models;
+using InkStone.App.Native;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace InkStone.Tests;
@@ -28,6 +29,83 @@ public sealed class RecoveryCatalogTests
             RecoveryCatalog.WriteMetadataAtomic(path, meta);
         }
         return path;
+    }
+
+    [TestMethod]
+    public void DiscoverAndPrune_PreservesBusyCheckpointAndMetadata()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var meta = new RecoveryCheckpointMetadata(null, null, "private", 1, 1, now, true);
+            string path = WriteValidCheckpoint(dir, "owned-a.inkstone", now, meta);
+            string sidecar = RecoveryCatalog.GetMetadataPath(path);
+            using (var claim = RecoveryCatalog.TryClaim(path))
+            {
+                Assert.IsNotNull(claim);
+                Assert.IsNull(RecoveryCatalog.TryClaim(path));
+                Assert.AreEqual(0, RecoveryCatalog.DiscoverAndPrune(dir, now).Count);
+            }
+            foreach (string busy in new[] { path, sidecar })
+            {
+                using var held = new FileStream(busy, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                Assert.AreEqual(0, RecoveryCatalog.DiscoverAndPrune(dir, now).Count);
+                Assert.IsTrue(File.Exists(path));
+                Assert.IsTrue(File.Exists(sidecar));
+            }
+            Assert.AreEqual(meta, RecoveryCatalog.DiscoverAndPrune(dir, now).Single().Metadata);
+
+            var legacy = WriteValidCheckpoint(dir, "legacy.inkstone", now.AddDays(-30), meta);
+            Assert.AreEqual(1, RecoveryCatalog.DiscoverAndPrune(dir, now, skipLegacy: true).Count);
+            Assert.IsTrue(File.Exists(legacy));
+            Assert.IsTrue(File.Exists(RecoveryCatalog.GetMetadataPath(legacy)));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [TestMethod]
+    public void RecoveryProtection_UsesCurrentProjectAndFailsClosedForMissingProvenance()
+    {
+        Guid id = Guid.NewGuid();
+        var locks = new Dictionary<Guid, bool> { [id] = false };
+        var metadata = new RecoveryCheckpointMetadata(id.ToString(), null, "art", 1, 1, DateTimeOffset.UtcNow, false);
+        var entry = new DiscoveredRecoveryEntry("source.inkstone", "source.meta.json", metadata, 200);
+        bool? Assess(DiscoveredRecoveryEntry e, bool vault) =>
+            RecoveryCatalog.RequiresVault(e, locks, _ => true, () => vault);
+
+        Assert.AreEqual(false, Assess(entry, true));
+        locks[id] = true;
+        Assert.AreEqual(true, Assess(entry, true));
+        Assert.AreEqual(true, Assess(entry with { MetadataPath = null }, false));
+        locks.Clear();
+        Assert.AreEqual(true, Assess(entry, true));
+        Assert.AreEqual(false, Assess(entry with { MetadataPath = null }, false));
+        Assert.AreEqual(true, Assess(entry with { Metadata = metadata with { WasLocked = true } }, false));
+        Assert.IsNull(RecoveryCatalog.RequiresVault(entry, null, _ => false, () => false));
+    }
+
+    [TestMethod]
+    public void ValidatedCopy_PreservesExistingDestinationAndSourceOnFailure()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string source = WriteValidCheckpoint(dir, "source.inkstone", DateTimeOffset.UtcNow);
+            string destination = Path.Combine(dir, "destination.inkstone");
+            File.WriteAllText(destination, "existing artwork");
+            Assert.ThrowsExactly<IOException>(() => RecoveryCatalog.WriteValidatedCopy(source, destination));
+            Assert.AreEqual("existing artwork", File.ReadAllText(destination));
+            CollectionAssert.AreEqual(ValidInkstonePayload, File.ReadAllBytes(source));
+            Assert.AreEqual(2, Directory.GetFiles(dir).Length);
+            nint engine = InkStoneNative.inkstone_engine_create(16, 16, 144, InkColorSpace.SRgb, 0);
+            Assert.AreNotEqual((nint)0, engine);
+            try { Assert.AreEqual(InkStatus.Ok, InkStoneNative.inkstone_doc_save(engine, source)); }
+            finally { InkStoneNative.inkstone_engine_destroy(engine); }
+            RecoveryCatalog.WriteValidatedCopy(source, destination);
+            CollectionAssert.AreEqual(File.ReadAllBytes(source), File.ReadAllBytes(destination));
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     [TestMethod]
@@ -121,7 +199,7 @@ public sealed class RecoveryCatalogTests
             Assert.AreEqual(legacyPath, surviving[0].CheckpointPath);
             Assert.IsNull(surviving[0].MetadataPath);
             Assert.AreEqual(RecoveryCatalog.FallbackRecoveryTitle, surviving[0].Metadata.Title);
-            Assert.IsFalse(surviving[0].Metadata.WasLocked);
+            Assert.IsTrue(surviving[0].Metadata.WasLocked);
 
             Assert.AreEqual("Snap 0", surviving[1].Metadata.Title);
             Assert.AreEqual("Snap 1", surviving[2].Metadata.Title);

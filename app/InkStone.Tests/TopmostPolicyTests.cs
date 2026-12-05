@@ -74,6 +74,28 @@ public sealed class TopmostPolicyTests
     }
 
     [TestMethod]
+    public void PinningWhileAPickerIsOpen_DefersTopmostUntilTheLastPickerCloses()
+    {
+        var coordinator = new TopmostSuspensionCoordinator<int>();
+        bool pinned = false;
+        var calls = new List<bool>();
+        coordinator.Register(1, () => pinned, calls.Add);
+        using (coordinator.Suspend())
+        {
+            using (coordinator.Suspend())
+            {
+                pinned = true;
+                coordinator.ApplyPinPreference(1);
+            }
+            Assert.IsEmpty(calls);
+        }
+        CollectionAssert.AreEqual(new[] { true }, calls);
+        pinned = false;
+        coordinator.ApplyPinPreference(1);
+        CollectionAssert.AreEqual(new[] { true, false }, calls);
+    }
+
+    [TestMethod]
     public void WindowRegisteredWhileSuspended_IsLoweredImmediately_AndRestoredOnExit()
     {
         var coordinator = new TopmostSuspensionCoordinator<int>();

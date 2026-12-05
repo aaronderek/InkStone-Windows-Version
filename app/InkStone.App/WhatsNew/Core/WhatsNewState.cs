@@ -21,6 +21,7 @@ public sealed class WhatsNewState
     private string? _lastSeenVersion;
     private bool _autoPresentDisabled;
     private string? _markedSeenInSessionVersion;
+    private Exception? _readError;
 
     public Exception? LastWriteError { get; private set; }
 
@@ -35,11 +36,25 @@ public sealed class WhatsNewState
     /// </summary>
     public void Reload()
     {
-        var persisted = _store.ReadState();
-        _lastSeenVersion = string.IsNullOrWhiteSpace(persisted.LastSeenVersion)
-            ? null
-            : persisted.LastSeenVersion.Trim();
-        _autoPresentDisabled = persisted.AutoPresentDisabled;
+        try
+        {
+            var persisted = _store.ReadState();
+            _lastSeenVersion = string.IsNullOrWhiteSpace(persisted.LastSeenVersion)
+                ? null
+                : persisted.LastSeenVersion.Trim();
+            _autoPresentDisabled = persisted.AutoPresentDisabled;
+            _readError = null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _readError = ex;
+        }
+    }
+
+    private bool HasReadableState()
+    {
+        if (_readError != null) Reload();
+        return _readError == null;
     }
 
     public string? LastSeenVersion => _lastSeenVersion ?? _markedSeenInSessionVersion;
@@ -54,7 +69,7 @@ public sealed class WhatsNewState
 
     public bool ShouldPresent(string currentVersion = CurrentVersion)
     {
-        if (_autoPresentDisabled)
+        if (!HasReadableState() || _autoPresentDisabled)
         {
             return false;
         }
@@ -66,7 +81,7 @@ public sealed class WhatsNewState
     }
 
     /// <summary>
-    /// Persists <paramref name="version"/> alongside the cached <see cref="AutoPresentDisabled"/>
+    /// Persists <paramref name="version"/> alongside the stored <see cref="AutoPresentDisabled"/>
     /// preference immediately (flushed to disk) so a crash or forced kill while viewing the window
     /// never triggers duplicate prompts on the next launch and never wipes the opt-out flag.
     /// </summary>
@@ -75,10 +90,17 @@ public sealed class WhatsNewState
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
         string normalized = version.Trim();
         _markedSeenInSessionVersion = normalized;
+        if (!HasReadableState())
+        {
+            LastWriteError = _readError;
+            return false;
+        }
         LastWriteError = null;
         try
         {
-            _store.WriteState(new WhatsNewPersistedState(normalized, _autoPresentDisabled));
+            var updated = _store.UpdateState(new(LastSeenVersion, _autoPresentDisabled),
+                current => current with { LastSeenVersion = normalized });
+            _autoPresentDisabled = updated.AutoPresentDisabled;
             _lastSeenVersion = normalized;
             return true;
         }
@@ -96,22 +118,28 @@ public sealed class WhatsNewState
     /// </summary>
     public bool TrySetAutoPresentDisabled(bool disabled, out string? error)
     {
-        bool previous = _autoPresentDisabled;
-        LastWriteError = null;
         error = null;
-        _autoPresentDisabled = disabled;
+        const string saveError = "无法保存新特性显示偏好，请检查本地配置目录的读写权限。";
+        if (!HasReadableState())
+        {
+            LastWriteError = _readError;
+            error = saveError;
+            return false;
+        }
 
         try
         {
-            string? effectiveVersion = _lastSeenVersion ?? _markedSeenInSessionVersion;
-            _store.WriteState(new WhatsNewPersistedState(effectiveVersion, disabled));
+            var updated = _store.UpdateState(new(LastSeenVersion, _autoPresentDisabled),
+                current => current with { AutoPresentDisabled = disabled });
+            _lastSeenVersion = updated.LastSeenVersion;
+            _autoPresentDisabled = disabled;
+            LastWriteError = null;
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _autoPresentDisabled = previous;
             LastWriteError = ex;
-            error = "无法保存新特性显示偏好，请检查本地配置目录的写入权限。";
+            error = saveError;
             return false;
         }
     }
@@ -121,6 +149,7 @@ public sealed class WhatsNewState
         _lastSeenVersion = null;
         _autoPresentDisabled = false;
         _markedSeenInSessionVersion = null;
+        _readError = null;
         LastWriteError = null;
         _store.Reset();
     }
