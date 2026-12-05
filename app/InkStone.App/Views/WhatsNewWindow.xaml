@@ -161,7 +161,7 @@
             Background="{ThemeResource WhatsNewRailBackgroundBrush}"
             BorderBrush="{ThemeResource WhatsNewRailDividerBrush}"
             BorderThickness="0,0,1,0">
-            <Grid Padding="20,34,20,18">
+            <Grid Padding="20,36,20,14">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -231,9 +231,9 @@
                         Style="{StaticResource ChapterRowButtonStyle}"
                         Click="ChapterRow_Click"
                         AutomationProperties.AutomationId="BtnWhatsNewChapter0">
-                        <Grid Padding="10,10,12,10">
+                        <Grid Padding="8,10,12,10">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="11" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
@@ -243,7 +243,7 @@
                                 Width="3"
                                 Height="34"
                                 CornerRadius="1.5"
-                                Margin="0,0,8,0"
+                                HorizontalAlignment="Left"
                                 VerticalAlignment="Center"
                                 Background="{ThemeResource WhatsNewAccentBarBrush}" />
                             <Border
@@ -280,9 +280,9 @@
                         Style="{StaticResource ChapterRowButtonStyle}"
                         Click="ChapterRow_Click"
                         AutomationProperties.AutomationId="BtnWhatsNewChapter1">
-                        <Grid Padding="10,10,12,10">
+                        <Grid Padding="8,10,12,10">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="11" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
@@ -292,7 +292,7 @@
                                 Width="3"
                                 Height="34"
                                 CornerRadius="1.5"
-                                Margin="0,0,8,0"
+                                HorizontalAlignment="Left"
                                 VerticalAlignment="Center"
                                 Background="{ThemeResource WhatsNewAccentBarBrush}"
                                 Visibility="Collapsed" />
@@ -330,9 +330,9 @@
                         Style="{StaticResource ChapterRowButtonStyle}"
                         Click="ChapterRow_Click"
                         AutomationProperties.AutomationId="BtnWhatsNewChapter2">
-                        <Grid Padding="10,10,12,10">
+                        <Grid Padding="8,10,12,10">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="11" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
@@ -342,7 +342,7 @@
                                 Width="3"
                                 Height="34"
                                 CornerRadius="1.5"
-                                Margin="0,0,8,0"
+                                HorizontalAlignment="Left"
                                 VerticalAlignment="Center"
                                 Background="{ThemeResource WhatsNewAccentBarBrush}"
                                 Visibility="Collapsed" />
@@ -377,8 +377,8 @@
                 </ScrollViewer>
 
                 <!-- Bottom Primary CTA, Replay Hint & Opt-Out -->
-                <StackPanel Grid.Row="2" Spacing="8">
-                    <Border Height="1" Background="{ThemeResource WhatsNewRailDividerBrush}" Margin="0,0,0,2" />
+                <StackPanel Grid.Row="2" Spacing="0">
+                    <Border Height="1" Background="{ThemeResource WhatsNewRailDividerBrush}" Margin="0,0,0,12" />
                     <Button
                         x:Name="PrimaryCtaButton"
                         Content="开始创作"
@@ -394,9 +394,11 @@
                         AutomationProperties.Name="开始创作" />
                     <TextBlock
                         x:Name="FooterHintText"
+                        Margin="0,10,0,2"
                         Text="随时可在「帮助 → 砚绘新特性」重温"
                         FontFamily="Microsoft YaHei UI"
                         FontSize="11.5"
+                        LineHeight="16"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                         TextAlignment="Center"
                         TextWrapping="Wrap" />
@@ -404,17 +406,20 @@
                         x:Name="AutoPresentDisabledCheckBox"
                         Content="不再自动显示新特性"
                         HorizontalAlignment="Center"
+                        HorizontalContentAlignment="Left"
+                        VerticalContentAlignment="Center"
                         MinWidth="0"
-                        MinHeight="24"
-                        Padding="6,0,0,0"
+                        MinHeight="32"
+                        Padding="8,0,0,0"
                         FontFamily="Microsoft YaHei UI"
-                        FontSize="11.5"
+                        FontSize="12"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                         Click="AutoPresentDisabledCheckBox_Click"
                         AutomationProperties.AutomationId="ChkWhatsNewDontShowAgain"
                         AutomationProperties.Name="不再自动显示新特性" />
                     <TextBlock
                         x:Name="AutoPresentErrorText"
+                        Margin="0,4,0,0"
                         Visibility="Collapsed"
                         FontFamily="Microsoft YaHei UI"
                         FontSize="11"
@@ -427,18 +432,25 @@
         </Border>
 
         <!-- Right Editorial Stage -->
-        <Grid Grid.Column="1" Padding="24,36,24,14">
+        <Grid
+            x:Name="RightStageGrid"
+            Grid.Column="1"
+            Padding="24,36,24,14"
+            SizeChanged="RightStageGrid_SizeChanged">
             <Grid.RowDefinitions>
-                <RowDefinition Height="*" MinHeight="136" MaxHeight="296" />
+                <RowDefinition x:Name="StageMediaRow" Height="100*" MinHeight="136" MaxHeight="326" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="1*" MinHeight="8" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- 16:10 Stage Mat Card (shrinks cleanly at 200%-250% DPI so copy/keycaps/CTA/pager never clip) -->
+            <!-- 16:10 Stage Mat Card (hugs exact 944:592 aspect ratio with zero side pillarbox; shrinks cleanly at 200%-250% DPI) -->
             <Border
                 x:Name="StageMatCard"
                 Grid.Row="0"
-                CornerRadius="12"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                CornerRadius="10"
                 BorderThickness="1"
                 Background="{ThemeResource WhatsNewStageMatBrush}"
                 BorderBrush="{ThemeResource WhatsNewStageBorderBrush}">
@@ -454,7 +466,7 @@
 
                     <!-- Graceful Native Vector Fallback (proportionally scaled via Viewbox when PNG asset is absent) -->
                     <Viewbox x:Name="VectorFallbackViewbox" Stretch="Uniform">
-                    <Grid x:Name="VectorFallbackHost" Width="516" Height="296" Padding="18">
+                    <Grid x:Name="VectorFallbackHost" Width="516" Height="324" Padding="18">
                         <!-- Chapter 1 Fallback: Transparent Color & Brush-Library Eraser -->
                         <Grid x:Name="FallbackEraserArt" Visibility="Visible" ColumnSpacing="14">
                             <Grid.ColumnDefinitions>
@@ -759,7 +771,7 @@
             </Border>
 
             <!-- Headline, Body, Live Windows Keycaps, and Ch 3 CTA -->
-            <Grid x:Name="StageCopyPanel" Grid.Row="1" Margin="0,14,0,0">
+            <Grid x:Name="StageCopyPanel" Grid.Row="1" Margin="0,16,0,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -787,7 +799,7 @@
                     MaxLines="3"
                     AutomationProperties.AutomationId="TxtWhatsNewBody" />
 
-                <Grid Grid.Row="2" Margin="0,10,0,0" VerticalAlignment="Top">
+                <Grid Grid.Row="2" Margin="0,12,0,0" MinHeight="30" VerticalAlignment="Top">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -818,14 +830,13 @@
                 </Grid>
             </Grid>
 
-            <!-- Bottom Minimal Pager (all hit targets >= 28x28 DIP) -->
+            <!-- Bottom Minimal Pager (pinned to bottom baseline aligned with left rail; all hit targets >= 28x28 DIP) -->
             <StackPanel
-                Grid.Row="2"
+                Grid.Row="3"
                 Orientation="Horizontal"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
                 Spacing="4"
-                Margin="0,6,0,0"
                 AutomationProperties.Name="章节翻页器">
 
                 <Button

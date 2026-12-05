@@ -96,8 +96,17 @@ public partial class App : Application
         e.SetObserved();
     }
 
-    private static string GetAppVersion() =>
-        typeof(App).Assembly.GetName().Version?.ToString(3) ?? "unknown";
+    private static string GetAppVersion()
+    {
+        var assembly = typeof(App).Assembly;
+        string? infoVersion = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(assembly)?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(infoVersion))
+        {
+            return infoVersion.Split('+', 2)[0].Trim();
+        }
+        return assembly.GetName().Version?.ToString(3) ?? "unknown";
+    }
 
     private static string? TryReadNativeLastError()
     {

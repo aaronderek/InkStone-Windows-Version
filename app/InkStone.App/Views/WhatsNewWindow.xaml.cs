@@ -394,8 +394,10 @@ public sealed partial class WhatsNewWindow : Window
                 BorderBrush = keyBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(8, 3, 8, 3),
+                Padding = new Thickness(8, 2, 8, 2),
                 MinWidth = 24,
+                MinHeight = 24,
+                VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = keycap.Keys,
@@ -492,6 +494,19 @@ public sealed partial class WhatsNewWindow : Window
     private void OnFallbackCheckerSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!_closed) BuildFallbackCheckerboard();
+    }
+
+    private void RightStageGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_closed) return;
+        double innerWidth = e.NewSize.Width - RightStageGrid.Padding.Left - RightStageGrid.Padding.Right;
+        if (innerWidth > 2.0)
+        {
+            // Match exact 944:592 screenshot aspect ratio (+2 DIP for StageMatCard's 1px border)
+            // so the card fills the full stage width without horizontal pillarbox or vertical dead space.
+            double idealHeight = Math.Ceiling((innerWidth - 2.0) * 592.0 / 944.0) + 2.0;
+            StageMediaRow.MaxHeight = Math.Max(136.0, idealHeight);
+        }
     }
 
     private void BuildFallbackCheckerboard()

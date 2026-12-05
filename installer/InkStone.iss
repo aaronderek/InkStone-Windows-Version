@@ -1,11 +1,17 @@
 ﻿#ifndef MinOsVersion
   #define MinOsVersion "10.0.26100"
 #endif
+#ifndef AppDisplayVersion
+  #define AppDisplayVersion AppVersion
+#endif
+#ifndef PackageVersion
+  #define PackageVersion AppVersion
+#endif
 
 [Setup]
 AppId={{0D616BB3-0D03-4BA7-8190-0C8C84F158CB}
 AppName=InkStone Windows Version
-AppVersion={#AppVersion}
+AppVersion={#AppDisplayVersion}
 AppPublisher=TigerMaxxin
 AppPublisherURL=https://github.com/aaronderek/InkStone-Windows-Version
 AppSupportURL=https://github.com/aaronderek/InkStone-Windows-Version/issues
@@ -32,7 +38,7 @@ UsePreviousLanguage=no
 Compression=lzma2
 SolidCompression=yes
 OutputDir={#OutputDir}
-OutputBaseFilename=InkStone-{#AppVersion}-Windows-x64-Setup
+OutputBaseFilename=InkStone-{#PackageVersion}-Windows-x64-Setup
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=InkStone Windows Version
 VersionInfoCompany=TigerMaxxin
