@@ -1501,3 +1501,160 @@ fn issue_16_17_d3d12_batched_readback_multi_chunk_40_tiles() {
         assert_eq!(act, exp, "Batched readback mismatch on tile #{i}");
     }
 }
+
+#[test]
+fn issue_28_pass_through_group_compositing_software_and_d3d12_parity() {
+    use inkstone_engine::GpuBackend;
+
+    fn run_check<G: GpuBackend>(mut eng: Engine<G>, label: &str) {
+        let bg_id = eng.doc.active;
+        // Fill background layer with opaque red (255, 0, 0, 255).
+        eng.fill_pixels(InkColor::new(1.0, 0.0, 0.0)).unwrap();
+
+        // Add group above background and mark it pass_through = true.
+        let group_id = eng.add_layer(LayerKind::Group).unwrap();
+        let child_id = eng.add_layer(LayerKind::Paint).unwrap();
+        // Fill child with opaque 50% gray (128, 128, 128, 255) and Multiply blend.
+        let gray = 128.0 / 255.0;
+        eng.fill_pixels(InkColor::new(gray, gray, gray)).unwrap();
+        eng.set_layer_blend(child_id, Blend::Multiply).unwrap();
+
+        // 1. Control: isolated group (pass_through = false) multiplies against transparent -> stays gray (128,128,128).
+        let iso = eng.read_merged_pixels().unwrap();
+        assert_eq!(
+            pixel_at(&iso, 16, 4, 4),
+            [128, 128, 128, 255],
+            "{label}: isolated group control"
+        );
+
+        // 2. Pass-through Fast Path (opacity=1.0, no mask): Multiply sees red backdrop -> (128, 0, 0, 255).
+        eng.attribute(group_id, "穿透组", |info| info.pass_through = true)
+            .unwrap();
+        let pt_full = eng.read_merged_pixels().unwrap();
+        let p_full = pixel_at(&pt_full, 16, 4, 4);
+        assert!(
+            p_full[0].abs_diff(128) <= 1 && p_full[1] == 0 && p_full[2] == 0 && p_full[3] == 255,
+            "{label}: pass-through fast path expected ~(128,0,0,255), got {p_full:?}"
+        );
+
+        let clip = eng.add_layer(LayerKind::Paint).unwrap();
+        eng.move_layer(clip, None, eng.doc.roots.len()).unwrap();
+        eng.toggle_clip(Some(clip)).unwrap();
+        assert_eq!(eng.read_merged_pixels().unwrap(), iso, "{label}: visible clip isolates");
+        eng.set_layer_visible(clip, false).unwrap();
+        assert_eq!(eng.read_merged_pixels().unwrap(), pt_full, "{label}: hidden clip");
+
+        eng.set_active(group_id, false).unwrap();
+        eng.create_layer_mask(LayerMaskSource::White).unwrap();
+        eng.remove_layer_mask(true).unwrap();
+        assert_eq!(eng.doc.layers[&group_id].info.kind, LayerKind::Paint);
+        assert_eq!(eng.read_merged_pixels().unwrap(), pt_full, "{label}: apply white mask");
+        eng.undo().unwrap();
+        assert!(eng.doc.layers[&group_id].layer_mask.is_some());
+        assert!(eng.doc.layers.contains_key(&child_id));
+        eng.undo().unwrap();
+
+        // 3. Pass-through General Path (opacity=0.5): lerp(red(255,0,0), mul(128,0,0), 0.5) ~= (192, 0, 0, 255).
+        eng.set_layer_opacity(group_id, 0.5, true).unwrap();
+        let pt_half = eng.read_merged_pixels().unwrap();
+        let p_half = pixel_at(&pt_half, 16, 4, 4);
+        assert!(
+            p_half[0].abs_diff(192) <= 2 && p_half[1] == 0 && p_half[2] == 0 && p_half[3] == 255,
+            "{label}: pass-through 50% opacity expected ~(192,0,0,255), got {p_half:?}"
+        );
+
+        // 4. Pass-through General Path with group layer mask: left half revealed (255), right half hidden (0).
+        eng.set_layer_opacity(group_id, 1.0, true).unwrap();
+        eng.set_active(group_id, false).unwrap();
+        eng.create_layer_mask(LayerMaskSource::Black).unwrap();
+        // Paint white on left half (x < 8) of mask via selection fill.
+        let mut mask_sel = vec![0u8; 16 * 16];
+        for y in 0..16 {
+            for x in 0..8 {
+                mask_sel[y * 16 + x] = 255;
+            }
+        }
+        eng.set_selection(Some(&mask_sel), MaskOp::Replace, None).unwrap();
+        eng.fill_pixels(InkColor::WHITE).unwrap();
+        eng.clear_selection().unwrap();
+
+        let pt_masked = eng.read_merged_pixels().unwrap();
+        let p_left = pixel_at(&pt_masked, 16, 2, 4);
+        let p_right = pixel_at(&pt_masked, 16, 12, 4);
+        assert!(
+            p_left[0].abs_diff(128) <= 1 && p_left[1] == 0 && p_left[2] == 0 && p_left[3] == 255,
+            "{label}: masked pass-through revealed half expected ~(128,0,0,255), got {p_left:?}"
+        );
+        assert_eq!(
+            p_right,
+            [255, 0, 0, 255],
+            "{label}: masked pass-through hidden half must preserve red backdrop"
+        );
+
+        eng.set_layer_opacity(group_id, 0.5, true).unwrap();
+        let partial = eng.read_merged_pixels().unwrap();
+        for apply_mask in [false, true] {
+            if apply_mask {
+                eng.remove_layer_mask(true).unwrap();
+            } else {
+                eng.merge_group().unwrap();
+            }
+            assert_eq!(eng.doc.layers[&group_id].info.kind, LayerKind::Paint);
+            assert_eq!(eng.read_merged_pixels().unwrap(), partial, "{label}: masked group bake");
+            eng.undo().unwrap();
+            assert_eq!(eng.read_merged_pixels().unwrap(), partial, "{label}: undo");
+            assert!(eng.doc.layers[&group_id].layer_mask.is_some());
+        }
+
+        eng.set_active(child_id, false).unwrap();
+        let nested = eng.group_active().unwrap();
+        eng.attribute(nested, "穿透组", |info| info.pass_through = true).unwrap();
+        assert_eq!(eng.read_merged_pixels().unwrap(), partial);
+        eng.set_active(nested, false).unwrap();
+        eng.merge_group().unwrap();
+        assert_eq!(eng.doc.layers[&nested].info.kind, LayerKind::Paint);
+        assert_eq!(eng.read_merged_pixels().unwrap(), partial, "{label}: nested group bake");
+        eng.undo().unwrap();
+        eng.set_active(child_id, false).unwrap();
+        let lower = eng.add_layer(LayerKind::Paint).unwrap();
+        eng.move_layer(lower, Some(nested), 0).unwrap();
+        eng.set_active(child_id, false).unwrap();
+        assert_eq!(eng.read_merged_pixels().unwrap(), partial, "{label}: merge-down precondition");
+        eng.merge_down().unwrap();
+        assert!(!eng.doc.layers.contains_key(&child_id));
+        assert_eq!(eng.read_merged_pixels().unwrap(), partial, "{label}: nested merge down");
+        eng.undo().unwrap();
+        assert_eq!(eng.read_merged_pixels().unwrap(), partial);
+
+        // 5. Explicitly switching group blend mode away from Normal clears pass_through.
+        eng.set_layer_blend(group_id, Blend::Screen).unwrap();
+        assert!(!eng.doc.layers[&group_id].info.pass_through);
+        // The nested alpha mix can land between the values representable by a
+        // single RGBA8 paint layer over a translucent backdrop.
+        eng.set_active(group_id, false).unwrap();
+        eng.remove_layer_mask(false).unwrap();
+        eng.attribute(group_id, "穿透组", |info| {
+            info.pass_through = true;
+            info.blend = Blend::Normal;
+        }).unwrap();
+        eng.set_layer_opacity(bg_id, 31.0 / 255.0, true).unwrap();
+        eng.set_layer_opacity(child_id, 31.0 / 255.0, true).unwrap();
+        eng.set_layer_opacity(group_id, 0.6, true).unwrap();
+        let translucent = eng.read_merged_pixels().unwrap();
+        let revision = eng.doc.revision;
+        match eng.merge_group() {
+            Ok(()) => assert_eq!(eng.doc.layers[&group_id].info.kind, LayerKind::Paint),
+            Err(inkstone_engine::error::InkError::Unsupported(_)) => {
+                assert_eq!(eng.doc.revision, revision);
+                assert_eq!(eng.doc.layers[&group_id].info.kind, LayerKind::Group);
+                assert!(eng.doc.layers.contains_key(&child_id));
+            }
+            Err(other) => panic!("{label}: unexpected merge error: {other}"),
+        }
+        assert_eq!(eng.read_merged_pixels().unwrap(), translucent, "{label}: translucent bake");
+    }
+
+    let sw = Engine::new_with_spec(SoftwareGpu::new(), 16, 16, 300, CanvasColorSpace::SRgb, false).unwrap();
+    run_check(sw, "SoftwareGpu");
+    run_check(new_gpu_engine(16, 16, false), "D3D12");
+}

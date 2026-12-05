@@ -18,8 +18,8 @@ pub mod types;
 pub use error::{IoError, IoResult};
 pub use image_io::{
     cpu_composite_band, decode_encoded_image_to_premul_rgba, encode_png_bytes, export_banded,
-    flatten_on_white_rgb, import_image, premultiply_rgba_in_place, tiles_from_premul_rgba,
-    unpremultiply_rgba_in_place, ExportImageFormat,
+    flatten_on_white_rgb, import_image, import_image_with_report, premultiply_rgba_in_place,
+    tiles_from_premul_rgba, unpremultiply_rgba_in_place, ExportImageFormat,
 };
 pub use library::{
     canvas_template_groups, default_data_root, factory_brush_presets, CanvasPreset,
@@ -30,10 +30,13 @@ pub use native_format::{
     read_inkstone, read_inkstone_bytes, write_inkstone, InkstoneVersion, SnapshotSaver, MAGIC_V1,
     MAGIC_V2, MAGIC_V3, MAX_MANIFEST_BYTES, REFERENCE_BIT,
 };
-pub use psd::{import_psd, import_psd_bytes};
+pub use psd::{
+    import_psd, import_psd_bytes, import_psd_bytes_with_report, import_psd_with_report,
+};
 pub use types::{
     BlendMode, BrushFamily, BrushPreset, BrushPresetGroup, BrushProfile, BrushRecipe,
-    BrushTipShape, CanvasColorSpace, CharcoalGrain, EraserSettings, LayerData, LayerInfo,
-    LayerKind, LayerMaskData, PaintingDocument, RgbColor, TileKey, TilePayload, DEFAULT_DPI,
-    MAX_CANVAS_SIDE, MAX_LAYERS, MAX_UNIQUE_TILES, TILE_BYTES, TILE_SIDE,
+    BrushTipShape, CanvasColorSpace, CharcoalGrain, EraserSettings, ImportOutcome, ImportReport,
+    ImportWarning, LayerData, LayerInfo, LayerKind, LayerMaskData, PaintingDocument, RgbColor,
+    TileKey, TilePayload, DEFAULT_DPI, MAX_CANVAS_SIDE, MAX_LAYERS, MAX_UNIQUE_TILES, TILE_BYTES,
+    TILE_SIDE,
 };

@@ -51,7 +51,8 @@ public sealed partial class FloatingPanelWindow : Window
             presenter.IsResizable = true;
             presenter.IsMaximizable = false;
             presenter.IsMinimizable = false;
-            presenter.IsAlwaysOnTop = true;
+            // Win32 SetOwnerWindow (GWLP_HWNDPARENT) already keeps floating panels above MainWindow
+            // without forcing WS_EX_TOPMOST over system file pickers, dialogs, or other apps (Issue #29).
         }
 
         double scale = SwapChainPanelInterop.GetWindowDpiScale(ownerWindow);

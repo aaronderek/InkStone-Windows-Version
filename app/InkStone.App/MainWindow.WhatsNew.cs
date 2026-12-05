@@ -136,7 +136,7 @@ public sealed partial class MainWindow
         if (_windowClosed) return;
         EnsureWhatsNewController();
 
-        if (!forceShow && !_whatsNewController!.State.ShouldPresent())
+        if (!forceShow && !_whatsNewController!.State.ShouldAutoPresent())
         {
             return;
         }
@@ -189,7 +189,7 @@ public sealed partial class MainWindow
     private bool IsWhatsNewStartupBlocked()
     {
         if (_windowClosed) return true;
-        if (ViewModel.Session.IsRecovering || ViewModel.GalleryOperationPending) return true;
+        if (ViewModel.Session.IsRecovering || ViewModel.GalleryOperationPending || ViewModel.StartupRecoveryPromptActive) return true;
         if (!DispatcherQueue.HasThreadAccess) return false;
 
         var xamlRoot = WindowRootGrid.XamlRoot;

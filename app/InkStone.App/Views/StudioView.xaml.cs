@@ -560,6 +560,7 @@ public sealed partial class StudioView : UserControl
         InspectorSplitter.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         SplitterColumn.Width = new GridLength(visible ? InspectorSplitterWidth : 0);
         UpdateInspectorWidth();
+        if (!_draggingRowSplitter) ApplyInspectorSplitRatio();
 
         TabToolItem.Text = _viewModel.ActiveTool == InkTool.Gradient ? "渐变" : "笔刷设置";
 
@@ -897,12 +898,25 @@ public sealed partial class StudioView : UserControl
         e.Handled = true;
     }
 
+    private void ApplyInspectorSplitRatio()
+    {
+        if (_viewModel == null) return;
+        double ratio = WorkspaceMigration.NormalizeInspectorSplitRatio(_viewModel.InspectorSplitRatio);
+        UpperInspectorRow.Height = new GridLength(ratio, GridUnitType.Star);
+        LowerInspectorRow.Height = new GridLength(1.0 - ratio, GridUnitType.Star);
+    }
+
     private void ResizeInspectorRows(double height)
     {
         double total = Math.Max(360.0, InspectorContainer.ActualHeight - 6.0);
         double topH = Math.Clamp(height, 180.0, total - 180.0);
-        UpperInspectorRow.Height = new GridLength(topH, GridUnitType.Star);
-        LowerInspectorRow.Height = new GridLength(total - topH, GridUnitType.Star);
+        double ratio = WorkspaceMigration.NormalizeInspectorSplitRatio(topH / total);
+        if (_viewModel != null)
+        {
+            _viewModel.InspectorSplitRatio = ratio;
+        }
+        UpperInspectorRow.Height = new GridLength(ratio, GridUnitType.Star);
+        LowerInspectorRow.Height = new GridLength(1.0 - ratio, GridUnitType.Star);
     }
 
     private void RowSplitter_PointerReleased(object sender, PointerRoutedEventArgs e)

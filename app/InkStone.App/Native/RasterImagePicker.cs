@@ -1,7 +1,6 @@
 using Microsoft.UI.Xaml;
 using Windows.Storage;
 using Windows.Storage.Pickers;
-using WinRT.Interop;
 
 namespace InkStone.App.Native;
 
@@ -20,8 +19,7 @@ internal static class RasterImagePicker
     public static async Task<StorageFile?> PickAsync(Window owner)
     {
         var picker = new FileOpenPicker();
-        InitializeWithWindow.Initialize(picker, SwapChainPanelInterop.GetWindowHandle(owner));
         AddFileTypes(picker);
-        return await picker.PickSingleFileAsync();
+        return await ModalPickerHost.PickSingleFileAsync(picker, fallback: owner);
     }
 }

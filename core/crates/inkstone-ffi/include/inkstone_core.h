@@ -36,7 +36,7 @@ extern "C" {
   #define INKSTONE_API __attribute__((visibility("default")))
 #endif
 
-#define INKSTONE_ABI_VERSION 4u
+#define INKSTONE_ABI_VERSION 5u
 #define INKSTONE_TILE_SIDE 256u
 #define INKSTONE_MAX_CANVAS_SIDE 8192u
 
@@ -801,6 +801,11 @@ INKSTONE_API void inkstone_wand_drag_free(InkWandDrag* drag);
 INKSTONE_API InkStatus inkstone_selection_select_all(InkEngine* engine);
 INKSTONE_API InkStatus inkstone_selection_clear(InkEngine* engine);
 INKSTONE_API InkStatus inkstone_selection_invert(InkEngine* engine);
+/* expand is -64..64 px, feather is 0..64 px. */
+INKSTONE_API InkStatus inkstone_selection_refine(
+    InkEngine* engine,
+    int32_t expand,
+    float feather);
 
 INKSTONE_API InkStatus inkstone_selection_from_layer_alpha(
     InkEngine* engine,
@@ -1005,6 +1010,12 @@ INKSTONE_API InkStatus inkstone_library_import_project(
     const char* utf8_file_path,
     InkUuid stack_id_or_zero,
     InkUuid* out_project_id);
+
+/** Import a native recovery artwork with its display title and initial lock state.
+ * A null or blank title uses the localized recovery title. */
+INKSTONE_API InkStatus inkstone_library_import_recovery(
+    InkLibrary* lib, InkEngine* engine, const char* utf8_file_path,
+    const char* utf8_title, InkBool locked, InkUuid* out_project_id);
 
 INKSTONE_API InkStatus inkstone_library_open_project(
     const InkLibrary* lib,

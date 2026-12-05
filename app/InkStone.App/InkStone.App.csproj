@@ -2,12 +2,14 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
-    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <!-- Single source of truth for minimum supported OS (Windows 11 24H2+, build 26100).
+         scripts/package.ps1 forwards this value to Inno Setup MinVersion and scripts/check-governance.ps1 verifies parity. -->
+    <TargetPlatformMinVersion>10.0.26100.0</TargetPlatformMinVersion>
     <RootNamespace>InkStone.App</RootNamespace>
     <AssemblyName>InkStone.App</AssemblyName>
     <Product>InkStone Windows Version</Product>
     <AssemblyTitle>InkStone Windows Version</AssemblyTitle>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>TigerMaxxin</Company>
     <Copyright>© TigerMaxxin 2026</Copyright>

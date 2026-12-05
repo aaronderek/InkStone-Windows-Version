@@ -314,6 +314,16 @@ pub trait GpuBackend: Send + Sync + 'static {
         mask: &Self::Texture,
     );
 
+    fn dispatch_pass_through_mix(
+        &self,
+        batch: &mut Self::Batch,
+        out: &Self::Texture,
+        backdrop: &Self::Texture,
+        group: &Self::Texture,
+        mask: Option<&Self::Texture>,
+        opacity: f32,
+    );
+
     fn dispatch_invert_layer_mask(
         &self,
         batch: &mut Self::Batch,

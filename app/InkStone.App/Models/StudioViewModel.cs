@@ -30,6 +30,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private int _saveInProgress;
     private ulong _lastObservedRevision;
+    private bool _isLoadingWorkspaceState;
 
     public bool IsSavingDocument => Volatile.Read(ref _saveInProgress) > 0;
 
@@ -112,10 +113,29 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
     public partial double InspectorWidth { get; set; } = 304;
 
     [ObservableProperty]
+    public partial double InspectorSplitRatio { get; set; } = WorkspaceMigration.DefaultInspectorSplitRatio;
+
+    [ObservableProperty]
     public partial int UpperInspectorTabIndex { get; set; } // Color, tool parameters (brush or gradient), stroke optimization
 
     [ObservableProperty]
     public partial int LowerInspectorTabIndex { get; set; } // 0 = Layers, 1 = Brush Library
+
+    partial void OnIsInspectorVisibleChanged(bool value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnInspectorWidthChanged(double value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnInspectorSplitRatioChanged(double value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnLowerInspectorTabIndexChanged(int value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnIsPaletteExpandedChanged(bool value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnSelectedPaletteIndexChanged(int value) => ScheduleWorkspaceSaveIfReady();
+    partial void OnPickerModeChanged(ColorPickerMode value) => ScheduleWorkspaceSaveIfReady();
+
+    private void ScheduleWorkspaceSaveIfReady()
+    {
+        if (!_isLoadingWorkspaceState)
+        {
+            ScheduleWorkspaceSave();
+        }
+    }
 
     [ObservableProperty]
     public partial string DocumentTitle { get; set; } = "未命名作品";
@@ -356,6 +376,25 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
         InkBrushPresetGroup.Texture,
         InkBrushPresetGroup.Custom,
     ];
+
+    public bool ToggleBrushGroupExpanded(InkBrushPresetGroup group)
+    {
+        bool expanded = ExpandedBrushGroups.Add(group);
+        if (!expanded)
+        {
+            ExpandedBrushGroups.Remove(group);
+        }
+        ScheduleWorkspaceSaveIfReady();
+        return expanded;
+    }
+
+    public void EnsureBrushGroupExpanded(InkBrushPresetGroup group)
+    {
+        if (ExpandedBrushGroups.Add(group))
+        {
+            ScheduleWorkspaceSaveIfReady();
+        }
+    }
 
     public LayerItemViewModel? ActiveLayer => Layers.FirstOrDefault(l => l.Id == ActiveLayerId);
     public BrushPresetModel? SelectedPreset => _presetById.GetValueOrDefault(SelectedPresetId);
@@ -1126,6 +1165,24 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
     [RelayCommand] public void SelectAll() { Session.SelectAll(); SyncFromEngine(); NotifyCanvasRedraw(); }
     [RelayCommand] public void ClearSelection() { Session.ClearSelection(); SyncFromEngine(); NotifyCanvasRedraw(); }
     [RelayCommand] public void InvertSelection() { Session.InvertSelection(); SyncFromEngine(); NotifyCanvasRedraw(); }
+
+    public bool RefineSelection(int expand, float feather)
+    {
+        int clampedExpand = Math.Clamp(expand, -64, 64);
+        float clampedFeather = Math.Clamp(feather, 0f, 64f);
+        InkStatus status = Session.RefineSelection(clampedExpand, clampedFeather);
+        if (status != InkStatus.Ok)
+        {
+            string? detail = Session.LastError ?? InkStoneNative.GetLastError();
+            RaiseNotification(string.IsNullOrWhiteSpace(detail)
+                ? "无法调整当前选区。"
+                : $"无法调整当前选区：{detail}");
+            return false;
+        }
+        SyncFromEngine();
+        NotifyCanvasRedraw();
+        return true;
+    }
     [RelayCommand] public void ClearPixels() { Session.ClearPixels(); SyncFromEngine(); NotifyCanvasRedraw(); }
 
     [RelayCommand]
@@ -1497,7 +1554,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             return;
         }
         if (!await SaveDocumentSilentAsync()) return;
-        Guid pid = Session.ImportLibraryProject(filePath);
+        Guid pid = Session.ImportLibraryProject(filePath, out InkStatus libraryStatus);
         if (pid != Guid.Empty)
         {
             ActiveProjectId = pid;
@@ -1511,26 +1568,31 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool isInk = filePath.EndsWith(".inkstone", StringComparison.OrdinalIgnoreCase);
-        InkStatus st = isInk ? Session.OpenDocument(filePath) : Session.ImportFile(filePath);
-        if (st == InkStatus.Ok)
+        // Only fall back to opening directly outside the gallery when the library itself
+        // is unavailable/unwritable, avoiding double-parsing files that already failed decode.
+        InkStatus st = libraryStatus;
+        if (libraryStatus is InkStatus.ErrInvalidState or InkStatus.ErrIo)
         {
-            ActiveProjectId = null;
-            ActiveFilePath = isInk ? filePath : null;
-            DocumentTitle = System.IO.Path.GetFileNameWithoutExtension(filePath);
-            IsGalleryVisible = false;
-            SyncFromEngine();
-            ResetOrientationRequested?.Invoke();
-            FitToWindowRequested?.Invoke();
+            bool isInk = filePath.EndsWith(".inkstone", StringComparison.OrdinalIgnoreCase);
+            st = isInk ? Session.OpenDocument(filePath) : Session.ImportFile(filePath);
+            if (st == InkStatus.Ok)
+            {
+                ActiveProjectId = null;
+                ActiveFilePath = isInk ? filePath : null;
+                DocumentTitle = System.IO.Path.GetFileNameWithoutExtension(filePath);
+                IsGalleryVisible = false;
+                SyncFromEngine();
+                ResetOrientationRequested?.Invoke();
+                FitToWindowRequested?.Invoke();
+                return;
+            }
         }
-        else
-        {
-            string? detail = Session.LastError ?? InkStoneNative.GetLastError();
-            string fileName = System.IO.Path.GetFileName(filePath);
-            RaiseNotification(string.IsNullOrWhiteSpace(detail)
-                ? $"无法导入“{fileName}”（{st}）。"
-                : $"无法导入“{fileName}”：{detail}");
-        }
+
+        string? detail = Session.LastError ?? InkStoneNative.GetLastError();
+        string fileName = System.IO.Path.GetFileName(filePath);
+        RaiseNotification(string.IsNullOrWhiteSpace(detail)
+            ? $"无法导入“{fileName}”（{st}）。"
+            : $"无法导入“{fileName}”：{detail}");
     }
 
     public void RenameCurrentDocument(string newTitle)
@@ -1823,6 +1885,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             SyncColorPropertiesFromState();
             return;
         }
+        _isLoadingWorkspaceState = true;
         try
         {
             var state = JsonSerializer.Deserialize<WorkspaceStateModel>(json);
@@ -1831,6 +1894,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             var normalized = WorkspaceMigration.NormalizeAndMigrate(
                 state,
                 id => _presetById.TryGetValue(id, out var preset) ? preset.ToRecipe() : null);
+            var uiState = WorkspaceMigration.NormalizeWorkspaceState(state);
 
             LiquifyMode = Enum.IsDefined(state.LiquifyMode) ? state.LiquifyMode : InkLiquifyMode.Push;
             LiquifyDiameter = Math.Clamp(state.LiquifyDiameter, MinLiquifyDiameter, MaxLiquifyDiameter);
@@ -1838,7 +1902,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             var fg = RgbColor.ParseHexOrDefault(state.ForegroundHex, RgbColor.FromHex(0x364D56));
             var bg = RgbColor.ParseHexOrDefault(state.BackgroundHex, RgbColor.FromHex(0xFFFFFF));
             var recent = new List<RgbColor>();
-            foreach (string hex in state.RecentHex.Take(TransparentColorState.MaxRecentColors))
+            foreach (string hex in uiState.RecentHex.Take(TransparentColorState.MaxRecentColors))
             {
                 if (RgbColor.TryParseHex(hex, out var c)) recent.Add(c);
             }
@@ -1855,8 +1919,15 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             EyedropperSampleSource = normalized.EyedropperSampleSource;
             OnPropertyChanged(nameof(EyedropperSampleSource));
 
+            ExpandedBrushGroups.Clear();
+            foreach (var group in uiState.ExpandedBrushGroups)
+            {
+                ExpandedBrushGroups.Add(group);
+            }
+
             IsInspectorVisible = state.SidebarVisible;
             InspectorWidth = Math.Clamp(state.SidebarWidth, 252, 420);
+            InspectorSplitRatio = uiState.InspectorSplitRatio;
             LowerInspectorTabIndex = state.ShowsLibrary ? 1 : 0;
             IsPaletteExpanded = state.PaletteExpanded;
             SelectedPaletteIndex = Math.Clamp(state.PaletteIndex, 0, Math.Max(0, ColorPalettes.Count - 1));
@@ -1868,7 +1939,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             if (custom != null)
             {
                 custom.Swatches.Clear();
-                foreach (string hex in state.CustomPaletteHex)
+                foreach (string hex in uiState.CustomPaletteHex)
                 {
                     if (RgbColor.TryParseHex(hex, out var c)) custom.Swatches.Add(new ColorSwatchModel(c.Hex, c));
                 }
@@ -1884,6 +1955,10 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
             RefreshDynamicGradientStopsIfPreset();
         }
         catch { }
+        finally
+        {
+            _isLoadingWorkspaceState = false;
+        }
     }
 
     /// <summary>
@@ -2102,6 +2177,7 @@ public sealed partial class StudioViewModel : ObservableObject, IDisposable
                 CustomPaletteHex = custom?.Swatches.Select(s => s.Color.Hex).ToList() ?? [],
                 SidebarVisible = IsInspectorVisible,
                 SidebarWidth = InspectorWidth,
+                InspectorSplitRatio = WorkspaceMigration.NormalizeInspectorSplitRatio(InspectorSplitRatio),
                 ShowsLibrary = LowerInspectorTabIndex == 1,
                 PaletteExpanded = IsPaletteExpanded,
                 PaletteIndex = SelectedPaletteIndex,

@@ -7,7 +7,7 @@
 **砚绘 · 为 Windows 11 打造的原生数字绘画应用**<br />
 38 波段光谱颜料混色 · Direct3D 12 绘画引擎 · WinUI 3 工作区
 
-[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-Windows-Version/releases/tag/v1.2.0)
+[![Release v1.2.1](https://img.shields.io/badge/Release-v1.2.1-2563eb?style=flat-square)](https://github.com/aaronderek/InkStone-Windows-Version/releases/tag/v1.2.1)
 [![Windows 11 x64](https://img.shields.io/badge/Windows%2011-24H2%2B%20%C2%B7%20x64-111827?style=flat-square)](#下载与安装)
 [![WinUI 3 and Direct3D 12](https://img.shields.io/badge/WinUI%203-Direct3D%2012-0078d4?style=flat-square)](#从源码构建与验证)
 [![MIT License](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
@@ -22,19 +22,26 @@
 
 ## 下载与安装
 
-**[下载 v1.2.0 Windows x64 安装包](https://github.com/aaronderek/InkStone-Windows-Version/releases/download/v1.2.0/InkStone-1.2.0-Windows-x64-Setup.exe)** · [SHA-256 校验文件](https://github.com/aaronderek/InkStone-Windows-Version/releases/download/v1.2.0/InkStone-1.2.0-Windows-x64-Setup.exe.sha256) · [发行说明](docs/releases/v1.2.0.md)
+**[下载 v1.2.1 Windows x64 安装包](https://github.com/aaronderek/InkStone-Windows-Version/releases/download/v1.2.1/InkStone-1.2.1-Windows-x64-Setup.exe)** · [SHA-256 校验文件](https://github.com/aaronderek/InkStone-Windows-Version/releases/download/v1.2.1/InkStone-1.2.1-Windows-x64-Setup.exe.sha256) · [发行说明](docs/releases/v1.2.1.md)
 
-1. 双击 `InkStone-1.2.0-Windows-x64-Setup.exe`，按安装向导选择目录和桌面快捷方式。
-2. 从「开始」菜单打开 **InkStone Windows Version**。更新时运行新版安装包即可。可在 Windows 的「已安装的应用」中卸载。
+1. 双击 `InkStone-1.2.1-Windows-x64-Setup.exe`，安装向导将按系统语言自动以简体中文或英文引导完成目录与快捷方式设置。
+2. 从「开始」菜单打开 **InkStone Windows Version**。更新时运行新版安装包即可（若应用正在运行会自动提示先关闭）。可在 Windows 的「已安装的应用」中卸载。
 
-需要 **Windows 11 24H2 或更高版本、x64 处理器**，建议使用支持 **Direct3D 12 Feature Level 12_0** 的 GPU 和最新驱动。安装按当前用户完成，包含 .NET 和 Windows App SDK 运行时。作品库保存于 `%LOCALAPPDATA%\InkStone`，卸载会保留作品。
+需要 **Windows 11 24H2（Build 26100）或更高版本、x64 处理器**，建议使用支持 **Direct3D 12 Feature Level 12_0** 的 GPU 和最新驱动。安装按当前用户完成，包含 .NET 和 Windows App SDK 运行时。作品库保存于 `%LOCALAPPDATA%\InkStone`，卸载会保留作品并提示保留位置。
 
 > [!NOTE]
-> v1.2.0 安装包未进行 Authenticode 签名，Windows SmartScreen 可能会提示发布者未知。要核对下载文件，可在下载目录运行以下 PowerShell 命令。结果应与上方校验文件中的 SHA-256 一致，字母大小写不影响比对。
+> v1.2.1 安装包未进行 Authenticode 签名，Windows SmartScreen 可能会提示发布者未知。要核对下载文件，可在下载目录运行以下 PowerShell 命令。结果应与上方校验文件中的 SHA-256 一致，字母大小写不影响比对。
 >
 > ```powershell
-> (Get-FileHash .\InkStone-1.2.0-Windows-x64-Setup.exe -Algorithm SHA256).Hash
+> (Get-FileHash .\InkStone-1.2.1-Windows-x64-Setup.exe -Algorithm SHA256).Hash
 > ```
+
+## 1.2.1 更新
+
+- **启动恢复和崩溃日志**。可将未保存的画稿恢复为独立图库作品，或校验后另存为外部文件。恢复作品继承图库锁，其他快照保留供后续处理。图库锁控制应用内访问，磁盘上的恢复副本使用普通 `.inkstone` 文件格式。发布版日志保存在 `%LOCALAPPDATA%\InkStone\Logs\`，可从「关于砚绘 InkStone」打开。
+- **PSD 导入保真度、流式保存与五格式 DPI 往返**：PSD 导入新增流式 ZIP / ZIP 预测图层解码、穿透（Pass-Through）图层组 GPU/CPU 合成、合成图回退透明度与白底去晕修复以及降级要素摘要通知；`.inkstone` 保存采用常驻工作线程流式并行 LZFSE 压缩；JPEG 导出改为真分带流式编码，JPEG/BMP/WebP 导入与 WebP 导出补齐 EXIF/JFIF DPI 元数据往返。
+- **交互、工作区持久化与快捷键加固**：修复悬浮面板及置顶参考图窗口遮挡文件选择器的问题；统一工作区 UI 状态（含笔刷分组折叠状态与检查器分割比例）自动保存与规范化恢复；快捷键 JSON 导入与单键重置新增原子冲突校验；修复「选择 → 羽化 / 扩展选区…」未作用于当前选区及「文件 → 画布属性…」误显不可编辑项的问题；新特性窗口新增「不再自动显示新特性」选项。
+- **安装体验、兼容基线与工程治理**：安装向导支持简体中文/英文自动切换、品牌化高 DPI 引导图、运行实例互斥检测与卸载保留数据提示；统一 Windows 11 24H2（`10.0.26100`）最低系统声明，并引入版本/OS/FFI 三端一致性治理校验脚本与 Windows CI。完整变更见[发行说明](docs/releases/v1.2.1.md)。
 
 ## 1.2.0 更新
 
@@ -105,7 +112,7 @@
 
 ### 画稿与导出
 
-可打开 `.inkstone` v1–v3。无图层蒙版的画稿保存为 v2，含蒙版的画稿保存为 v3。可导出 PNG、JPEG、TIFF、WebP 或 BMP，前四种会附带文档的 ICC 配置。PSD 支持导入 8 位 RGB 或灰度的原始及 PackBits 图层。部分 PSD 可回退到内嵌合成图。Windows 版已测试 Swift v3 蒙版表示，仍待在真实 Mac 上复测完整的跨平台编辑往返。
+可打开 `.inkstone` v1–v3。无图层蒙版的画稿保存为 v2，含蒙版的画稿保存为 v3。可导出 PNG、JPEG、TIFF、WebP 或 BMP，前四种会附带文档的 ICC 配置，五种格式均支持 DPI 元数据读写往返。PSD 支持导入 8 位 RGB 或灰度的原始、PackBits 与 ZIP（含预测）压缩图层及穿透（Pass-Through）图层组，遇到文字/智能对象/填充栅格化、忽略调整图层/样式/矢量蒙版、未知混合模式或回退合成图时会在画室内提示摘要。Windows 版已测试 Swift v3 蒙版表示。旧版 macOS 读取器可能按隔离组显示 Windows 保存的穿透组。完整跨平台编辑往返仍待在 Mac 上验证。
 
 ## 常用快捷键
 
@@ -135,7 +142,7 @@
 
 ## 从源码构建与验证
 
-当前源码构建 1.2.0。要构建对应发行版本，请使用 [v1.2.0 标签下的源码](https://github.com/aaronderek/InkStone-Windows-Version/tree/v1.2.0)。
+当前源码构建 1.2.1。要构建对应发行版本，请使用 [v1.2.1 标签下的源码](https://github.com/aaronderek/InkStone-Windows-Version/tree/v1.2.1)。
 
 需要 PowerShell 7、.NET SDK 10.0.301+、Rust 1.94+（`x86_64-pc-windows-msvc`）、Visual Studio C++ Build Tools 和 Windows 11 SDK 10.0.26100.0（含 `dxc.exe`）。构建安装包还需 Inno Setup 6，并将 `ISCC.exe` 加入 `PATH` 或传给 `-InnoCompiler`。
 

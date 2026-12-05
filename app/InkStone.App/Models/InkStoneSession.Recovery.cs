@@ -8,12 +8,14 @@ public sealed unsafe partial class InkStoneSession
     private readonly object _engineLifetime = new();
     private Func<nint, InkStatus> _restoreSource;
     private string? _checkpointPath;
+    private FileStream? _checkpointClaim;
     private ulong _checkpointRevision;
     private long _documentGeneration;
     private bool _recovering;
     private bool _explicitlyDiscarded;
     internal bool IsRecovering { get { lock (_sync) return _recovering; } }
     internal bool HasPendingRecoveryCheckpoint { get { lock (_sync) return _checkpointPath != null; } }
+    internal long DocumentGeneration { get { lock (_sync) return _documentGeneration; } }
     private bool _captureFailed;
     internal event Action? DeviceLost;
     internal string RecoveryMessage { get; private set; } = string.Empty;
@@ -56,16 +58,15 @@ public sealed unsafe partial class InkStoneSession
 
     private static void DeleteCheckpoint(string? path)
     {
-        if (path == null) return;
-        try { File.Delete(path); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        RecoveryCatalog.DeleteCheckpointFiles(path);
     }
 
     private void ForgetCheckpoint()
     {
         _documentGeneration++;
         DeleteCheckpoint(_checkpointPath);
+        _checkpointClaim?.Dispose();
+        _checkpointClaim = null;
         _checkpointPath = null;
         _checkpointRevision = 0;
         _captureFailed = false;
@@ -98,38 +99,99 @@ public sealed unsafe partial class InkStoneSession
         SetRecoverySource(eng => WithGalleryIndex(() =>
             InkStoneNative.inkstone_library_open_project(_library, eng, InkUuid.FromGuid(projectId)), InkStatus.ErrInvalidState));
 
-    internal void CaptureCheckpoint()
+    internal void CaptureCheckpoint(RecoveryCheckpointMetadata metadata, long generation)
     {
-        string path = Path.Combine(GalleryVault.DefaultDataRoot, "Library", "Recovery", $"{Guid.NewGuid():N}.inkstone");
+        string path = Path.Combine(RecoveryCatalog.DefaultRecoveryDirectory, $"owned-{Guid.NewGuid():N}.inkstone");
         nint snapshot;
         ulong revision;
-        long generation;
+        int docWidth = metadata.Width;
+        int docHeight = metadata.Height;
         lock (_sync)
         {
-            if (_disposed || _recovering || _engine == 0) return;
-            generation = _documentGeneration;
+            if (_disposed || _recovering || _engine == 0 || generation != _documentGeneration) return;
             InkStatus status = InkStoneNative.inkstone_doc_capture_recovery(_engine, _checkpointRevision, out snapshot, out revision);
             if (status != InkStatus.Ok) { ReportCheckpointFailure(); return; }
             if (snapshot == 0) return;
+            if ((docWidth <= 0 || docHeight <= 0) &&
+                InkStoneNative.inkstone_doc_get_info(_engine, out var info) == InkStatus.Ok)
+            {
+                docWidth = (int)info.Width;
+                docHeight = (int)info.Height;
+            }
         }
 
         // The native snapshot owns only CPU data. Save in the background even if the
         // user opens another painting or the old GPU disappears during compression.
-        bool written = InkStoneNative.inkstone_doc_write_recovery(snapshot, path) == InkStatus.Ok;
+        FileStream? claim = null;
+        try
+        {
+            Directory.CreateDirectory(RecoveryCatalog.DefaultRecoveryDirectory);
+            claim = RecoveryCatalog.TryClaim(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        if (claim == null)
+        {
+            InkStoneNative.inkstone_doc_snapshot_free(snapshot);
+            lock (_sync) ReportCheckpointFailure();
+            return;
+        }
+        bool written;
+        try
+        {
+            // Publish provenance first. A crash after the native writer commits can
+            // never leave a private painting with its protection information missing.
+            RecoveryCatalog.WriteMetadataAtomic(path, metadata with
+            {
+                Width = docWidth,
+                Height = docHeight,
+                SavedAtUtc = DateTimeOffset.UtcNow,
+            });
+            written = InkStoneNative.inkstone_doc_write_recovery(snapshot, path) == InkStatus.Ok;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            InkStoneNative.inkstone_doc_snapshot_free(snapshot);
+            written = false;
+        }
         lock (_sync)
         {
             if (_disposed || generation != _documentGeneration || !written)
             {
                 DeleteCheckpoint(path);
+                claim.Dispose();
                 if (!_disposed && generation == _documentGeneration && !written) ReportCheckpointFailure();
                 return;
             }
             DeleteCheckpoint(_checkpointPath);
+            _checkpointClaim?.Dispose();
+            _checkpointClaim = claim;
             _checkpointPath = path;
             _checkpointRevision = revision;
             _captureFailed = false;
         }
     }
+
+    internal T WithFreshRecoveryCatalog<T>(Func<T> action, T failure)
+    {
+        lock (_sync)
+        {
+            _libraryVersion = null;
+            return WithGalleryIndex(action, failure);
+        }
+    }
+
+    internal Guid ImportRecoveryProject(string path, string title, bool locked) =>
+        WithGalleryIndex(() =>
+        {
+            if (_engine == 0 || HasPendingRecoveryCheckpoint || IsDocumentDirtyOrTransforming()) return Guid.Empty;
+            InkStatus status = InkStoneNative.inkstone_library_import_recovery(
+                _library, _engine, path, title, locked ? (byte)1 : (byte)0, out var id);
+            LastError = status == InkStatus.Ok ? null : InkStoneNative.GetLastError();
+            if (status == InkStatus.Ok) SetLibraryRecoverySource(id.ToGuid());
+            DrainNotificationsLocked();
+            return status == InkStatus.Ok ? id.ToGuid() : Guid.Empty;
+        }, Guid.Empty);
 
     private void ReportCheckpointFailure()
     {
@@ -186,6 +248,8 @@ public sealed unsafe partial class InkStoneSession
                 if (usedSourceFallback)
                 {
                     // Leave the unreadable file at its unique path for diagnosis.
+                    _checkpointClaim?.Dispose();
+                    _checkpointClaim = null;
                     _checkpointPath = null;
                     _checkpointRevision = 0;
                 }

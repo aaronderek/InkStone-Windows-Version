@@ -6,6 +6,7 @@ using InkStone.App.Controls;
 using InkStone.App.Models;
 using InkStone.App.Native;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -21,11 +22,13 @@ public sealed partial class NewCanvasDialog : ContentDialog
     private const int MaxDpi = 2400;
 
     private readonly List<CanvasPresetModel> _presets = [];
+    private readonly bool _editPropertiesMode;
     private bool _syncing;
 
     public NewCanvasDialog(StudioViewModel viewModel, CanvasSpec? initial = null, bool editPropertiesMode = false)
     {
         InitializeComponent();
+        _editPropertiesMode = editPropertiesMode;
 
         ResultSpec = initial != null
             ? new CanvasSpec
@@ -42,8 +45,38 @@ public sealed partial class NewCanvasDialog : ContentDialog
         if (editPropertiesMode)
         {
             Title = "画布属性";
-            DialogHeaderSubtitle.Text = "修改当前画布尺寸、分辨率与色彩空间";
-            PrimaryButtonText = "应用属性";
+            DialogHeaderSubtitle.Text = "查看画布规格并修改作品标题";
+            EditModeHeaderSubtitle.Text = "查看当前画布规格并修改作品标题（画布尺寸、分辨率与色彩空间在创建后保持不变）";
+            EditModeHeaderSubtitle.Visibility = Visibility.Visible;
+            PrimaryButtonText = "保存标题";
+            AutomationProperties.SetName(this, "画布属性对话框");
+
+            PresetsPane.Visibility = Visibility.Collapsed;
+            PresetsColumn.Width = new GridLength(0);
+            InspectorColumn.Width = new GridLength(1, GridUnitType.Star);
+            RootDialogGrid.ColumnSpacing = 0;
+            RootDialogGrid.Width = 340;
+            RootDialogGrid.Height = double.NaN;
+            Resources["ContentDialogMinWidth"] = 380.0;
+            Resources["ContentDialogMaxWidth"] = 420.0;
+
+            PortraitToggle.IsEnabled = false;
+            LandscapeToggle.IsEnabled = false;
+            SwapDimensionsButton.IsEnabled = false;
+            WidthBox.IsEnabled = false;
+            HeightBox.IsEnabled = false;
+            Dpi72Btn.IsEnabled = false;
+            Dpi144Btn.IsEnabled = false;
+            Dpi300Btn.IsEnabled = false;
+            DpiBox.IsEnabled = false;
+            ColorSpaceCombo.IsEnabled = false;
+            WhitePaperToggle.IsEnabled = false;
+            TransparentPaperToggle.IsEnabled = false;
+            Loaded += (_, _) =>
+            {
+                TitleBox.Focus(FocusState.Programmatic);
+                TitleBox.SelectAll();
+            };
         }
         else
         {
@@ -52,20 +85,23 @@ public sealed partial class NewCanvasDialog : ContentDialog
             PrimaryButtonText = "创建画布";
         }
 
-        foreach (var group in viewModel.TemplateGroups)
+        if (!editPropertiesMode)
         {
-            foreach (var p in group.Presets)
+            foreach (var group in viewModel.TemplateGroups)
             {
-                if (_presets.All(existing => existing.Id != p.Id))
+                foreach (var p in group.Presets)
                 {
-                    _presets.Add(p);
+                    if (_presets.All(existing => existing.Id != p.Id))
+                    {
+                        _presets.Add(p);
+                    }
                 }
             }
-        }
 
-        PresetCountText.Text = $"{_presets.Count} 项";
-        ActualThemeChanged += (_, _) => BuildPresetCards();
-        BuildPresetCards();
+            PresetCountText.Text = $"{_presets.Count} 项";
+            ActualThemeChanged += (_, _) => BuildPresetCards();
+            BuildPresetCards();
+        }
         SyncControlsFromSpec();
     }
 
@@ -201,8 +237,8 @@ public sealed partial class NewCanvasDialog : ContentDialog
     private void ValidateAndUpdateReadout()
     {
         var (pw, ph, pd) = ParseInputs();
-        bool sizeValid = pw is >= 1 and <= MaxCanvasSide && ph is >= 1 and <= MaxCanvasSide;
-        bool dpiValid = pd is >= 1 and <= MaxDpi;
+        bool sizeValid = _editPropertiesMode || (pw is >= 1 and <= MaxCanvasSide && ph is >= 1 and <= MaxCanvasSide);
+        bool dpiValid = _editPropertiesMode || pd is >= 1 and <= MaxDpi;
 
         if (!sizeValid)
         {
@@ -336,6 +372,12 @@ public sealed partial class NewCanvasDialog : ContentDialog
 
     private void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
+        if (_editPropertiesMode)
+        {
+            string title = TitleBox.Text.Trim();
+            ResultSpec.Title = string.IsNullOrEmpty(title) ? "未命名作品" : title;
+            return;
+        }
         var (pw, ph, pd) = ParseInputs();
         if (pw is not (>= 1 and <= MaxCanvasSide) || ph is not (>= 1 and <= MaxCanvasSide) || pd is not (>= 1 and <= MaxDpi))
         {

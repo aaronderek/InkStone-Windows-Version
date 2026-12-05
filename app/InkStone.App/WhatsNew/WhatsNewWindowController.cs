@@ -90,7 +90,8 @@ public sealed class WhatsNewWindowController : IDisposable
             requestedTheme,
             _shortcutDisplayProvider,
             onOpenShortcutSettings,
-            _assetBaseDirectory)
+            _assetBaseDirectory,
+            _state)
         {
             ForceReduceMotionForTesting = ForceReduceMotionForTesting,
         };

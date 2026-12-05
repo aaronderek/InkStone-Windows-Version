@@ -84,6 +84,7 @@ public sealed unsafe partial class InkStoneSession : IDisposable
             {
                 ForgetCheckpoint();
             }
+            _checkpointClaim?.Dispose();
             _galleryMutex.Dispose();
         }
     }
@@ -99,6 +100,54 @@ public sealed unsafe partial class InkStoneSession : IDisposable
                 NotificationReceived?.Invoke(msg);
             }
         }
+    }
+
+    private List<string>? TakeNotificationsLocked()
+    {
+        if (_engine == 0) return null;
+        List<string>? messages = null;
+        while (InkStoneNative.inkstone_engine_take_notification(_engine, out nint ptr) == InkStatus.Ok && ptr != 0)
+        {
+            string? msg = InkStoneNative.ConsumeOwnedString(ptr);
+            if (!string.IsNullOrEmpty(msg))
+            {
+                messages ??= new List<string>(1);
+                messages.Add(msg);
+            }
+        }
+        return messages;
+    }
+
+    private void DispatchNotifications(List<string>? messages)
+    {
+        if (messages == null) return;
+        var handler = NotificationReceived;
+        if (handler == null) return;
+        foreach (string msg in messages)
+        {
+            handler(msg);
+        }
+    }
+
+    private void RunLayerAction(Func<nint, InkStatus> action, string fallbackErrorMessage)
+    {
+        List<string>? notifications = null;
+        lock (_sync)
+        {
+            if (_engine == 0) return;
+            InkStatus status = action(_engine);
+            string? error = status == InkStatus.Ok ? null : InkStoneNative.GetLastError();
+            LastError = error;
+            notifications = TakeNotificationsLocked();
+            string? errorNotice = LayerActionNotificationPolicy.SelectErrorNotification(
+                status, error, notifications, fallbackErrorMessage);
+            if (!string.IsNullOrEmpty(errorNotice))
+            {
+                notifications ??= new List<string>(1);
+                notifications.Add(errorNotice);
+            }
+        }
+        DispatchNotifications(notifications);
     }
 
     public InkStatus AttachPanel(nint swapChainPanelUnknown, uint widthPx, uint heightPx, float dpiScaleX, float dpiScaleY)
@@ -725,6 +774,18 @@ public sealed unsafe partial class InkStoneSession : IDisposable
     public void ClearSelection() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_selection_clear(_engine); } }
     public void InvertSelection() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_selection_invert(_engine); } }
 
+    public InkStatus RefineSelection(int expand, float feather)
+    {
+        lock (_sync)
+        {
+            if (_engine == 0) return InkStatus.ErrInvalidState;
+            InkStatus st = InkStoneNative.inkstone_selection_refine(_engine, expand, feather);
+            LastError = st == InkStatus.Ok ? null : InkStoneNative.GetLastError();
+            DrainNotificationsLocked();
+            return st;
+        }
+    }
+
     public void SelectFromLayerAlpha(Guid layerId, InkMaskOp op)
     {
         lock (_sync)
@@ -895,14 +956,17 @@ public sealed unsafe partial class InkStoneSession : IDisposable
     public void PreviewLayerBlend(Guid id, int blendOrNeg1) { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_layer_preview_blend(_engine, InkUuid.FromGuid(id), blendOrNeg1); } }
     public void ToggleLayerClip(Guid id) { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_layer_toggle_clip(_engine, InkUuid.FromGuid(id)); DrainNotificationsLocked(); } } }
     public void ToggleLayerAlphaLock(Guid id) { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_layer_toggle_alpha_lock(_engine, InkUuid.FromGuid(id)); DrainNotificationsLocked(); } } }
-    public void MergeDown() { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_layer_merge_down(_engine); DrainNotificationsLocked(); } } }
-    public void MergeGroup() { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_layer_merge_group(_engine); DrainNotificationsLocked(); } } }
-    public void MergeVisible() { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_layer_merge_visible(_engine); DrainNotificationsLocked(); } } }
+    public void MergeDown() => RunLayerAction(InkStoneNative.inkstone_layer_merge_down, "向下合并失败");
+    public void MergeGroup() => RunLayerAction(InkStoneNative.inkstone_layer_merge_group, "合并组失败");
+    public void MergeVisible() => RunLayerAction(InkStoneNative.inkstone_layer_merge_visible, "合并可见图层失败");
     public void CreateLayerMask(InkLayerMaskSource source) { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_mask_create(_engine, source); DrainNotificationsLocked(); } } }
     public void ToggleLayerMaskEnabled(Guid id) { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_mask_toggle_enabled(_engine, InkUuid.FromGuid(id)); } }
     public void ToggleMaskSoloPreview() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_mask_toggle_solo_preview(_engine); } }
     public void InvertLayerMask() { lock (_sync) { if (_engine != 0) InkStoneNative.inkstone_mask_invert(_engine); } }
-    public void RemoveLayerMask(bool applyToLayer) { lock (_sync) { if (_engine != 0) { InkStoneNative.inkstone_mask_remove(_engine, applyToLayer ? (byte)1 : (byte)0); DrainNotificationsLocked(); } } }
+    public void RemoveLayerMask(bool applyToLayer) =>
+        RunLayerAction(
+            eng => InkStoneNative.inkstone_mask_remove(eng, applyToLayer ? (byte)1 : (byte)0),
+            applyToLayer ? "应用图层蒙版失败" : "移除图层蒙版失败");
 
     public RenderedImageData? RenderLayerThumbnail(Guid layerId, bool isMask, uint sizePx = 64)
     {
@@ -1064,18 +1128,29 @@ public sealed unsafe partial class InkStoneSession : IDisposable
         }, Guid.Empty);
     }
 
-    public Guid ImportLibraryProject(string filePath, Guid stackId = default)
+    public Guid ImportLibraryProject(string filePath, Guid stackId = default) =>
+        ImportLibraryProject(filePath, out _, stackId);
+
+    public Guid ImportLibraryProject(string filePath, out InkStatus status, Guid stackId = default)
     {
-        return WithGalleryIndex(() =>
+        InkStatus localStatus = InkStatus.ErrInvalidState;
+        Guid imported = WithGalleryIndex(() =>
         {
-            if (_library == 0 || _engine == 0) return Guid.Empty;
+            if (_library == 0 || _engine == 0)
+            {
+                localStatus = InkStatus.ErrInvalidState;
+                return Guid.Empty;
+            }
             InkStatus st = InkStoneNative.inkstone_library_import_project(
                 _library, _engine, filePath, InkUuid.FromGuid(stackId), out InkUuid id);
+            localStatus = st;
             LastError = st == InkStatus.Ok ? null : InkStoneNative.GetLastError();
             DrainNotificationsLocked();
             if (st == InkStatus.Ok) SetLibraryRecoverySource(id.ToGuid());
             return st == InkStatus.Ok ? id.ToGuid() : Guid.Empty;
         }, Guid.Empty);
+        status = localStatus;
+        return imported;
     }
 
     public InkStatus OpenLibraryProject(Guid projectId)

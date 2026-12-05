@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use inkstone_io::{
     canvas_template_groups, cpu_composite_band, decode_encoded_image_to_premul_rgba,
-    encode_png_bytes, export_banded, factory_brush_presets, import_image, import_psd_bytes,
-    read_inkstone, read_inkstone_bytes, write_inkstone, BlendMode, BrushFamily,
-    BrushPresetGroup, CanvasColorSpace, ExportImageFormat, GalleryItem, LayerData, LayerInfo,
+    encode_png_bytes, export_banded, factory_brush_presets, import_image,
+    import_image_with_report, import_psd_bytes, import_psd_bytes_with_report, read_inkstone,
+    read_inkstone_bytes, write_inkstone, BlendMode, BrushFamily, BrushPresetGroup,
+    CanvasColorSpace, ExportImageFormat, GalleryItem, ImportWarning, IoError, LayerData, LayerInfo,
     LayerKind, LayerMaskData, LibrarySort, PaintingDocument, ProjectLibrary, SnapshotSaver,
     TileKey, TilePayload, WorkspaceState, MAGIC_V1, MAGIC_V2, MAGIC_V3, REFERENCE_BIT, TILE_BYTES,
     TILE_SIDE,
@@ -692,6 +693,7 @@ fn raster_export_preserves_wide_gamut_profiles_and_converts_bmp() {
             assert_eq!(tile[3], 255, "{ext} alpha");
             if format == ExportImageFormat::Bmp {
                 assert_eq!(doc.color_space, CanvasColorSpace::SRgb);
+                assert_eq!(doc.dpi, 144, "bmp DPI must round-trip");
                 let expected = match color_space {
                     CanvasColorSpace::DisplayP3 => [138, 59, 21],
                     CanvasColorSpace::AdobeRgb => [146, 62, 23],
@@ -717,9 +719,7 @@ fn raster_export_preserves_wide_gamut_profiles_and_converts_bmp() {
             for (actual, expected) in tile[..3].iter().copied().zip([128, 64, 32]) {
                 assert!(actual.abs_diff(expected) <= tolerance, "{ext} pixel data");
             }
-            if matches!(format, ExportImageFormat::Png | ExportImageFormat::Tiff) {
-                assert_eq!(doc.dpi, 144);
-            }
+            assert_eq!(doc.dpi, 144, "{ext} DPI must round-trip");
         }
     }
 }
@@ -860,6 +860,9 @@ fn library_index_failure_preserves_existing_projects() {
 
     fs::rename(&index, &index_backup).unwrap();
     fs::create_dir(&index).unwrap();
+    assert!(library.create_project_with_lock("恢复", &painting, None, Some(b"cover"), true).is_err());
+    assert_eq!(fs::read_dir(library.projects_dir()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(thumb.parent().unwrap()).unwrap().count(), 1);
     assert!(library.delete_project(project.id).is_err());
     assert!(library.project(project.id).is_some());
     assert_eq!(library.stack(stack.id).unwrap().modified_at, original_stack.modified_at);
@@ -1275,4 +1278,421 @@ fn issue_13_bounded_lzfse_rejects_decompression_bomb_and_truncated_tile() {
         read_inkstone_bytes(&short_file).is_err(),
         "Under-length LZFSE tile must be rejected"
     );
+}
+
+// ============================================================================
+// v1.2.1 Regressions: Issues #26, #27, #28, #33, #34
+// ============================================================================
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn horizontal_predict_rows(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height];
+    for y in 0..height {
+        let row = &raw[y * width..(y + 1) * width];
+        let dst = &mut out[y * width..(y + 1) * width];
+        dst[0] = row[0];
+        for x in 1..width {
+            dst[x] = row[x].wrapping_sub(row[x - 1]);
+        }
+    }
+    out
+}
+
+#[test]
+fn issue_26_psd_zip_and_zip_prediction_layers_bomb_and_import_report() {
+    let build_zip_psd = |compression: u16,
+                         extra_blocks: &[(&[u8; 4], &[u8])],
+                         blend_key: &[u8; 4],
+                         bomb_channel: bool|
+     -> Vec<u8> {
+        let w = 20u32;
+        let h = 12u32;
+        let mut r_plane = vec![0u8; (w * h) as usize];
+        let mut g_plane = vec![0u8; (w * h) as usize];
+        let mut b_plane = vec![0u8; (w * h) as usize];
+        let mut a_plane = vec![255u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = y * (w as usize) + x;
+                r_plane[idx] = ((x * 11 + y * 5) & 0xFF) as u8;
+                g_plane[idx] = ((x * 3 + y * 17) & 0xFF) as u8;
+                b_plane[idx] = 90;
+                a_plane[idx] = if x < 4 { 128 } else { 255 };
+            }
+        }
+        let encode_ch = |plane: &[u8]| -> Vec<u8> {
+            let mut ch = Vec::new();
+            ch.extend_from_slice(&compression.to_be_bytes());
+            let source = if compression == 3 {
+                horizontal_predict_rows(plane, w as usize, h as usize)
+            } else {
+                plane.to_vec()
+            };
+            ch.extend_from_slice(&zlib_compress(&source));
+            ch
+        };
+        let ch_r = if bomb_channel {
+            let mut ch = Vec::new();
+            ch.extend_from_slice(&2u16.to_be_bytes());
+            ch.extend_from_slice(&zlib_compress(&vec![0u8; 512 * 1024]));
+            ch
+        } else {
+            encode_ch(&r_plane)
+        };
+        let ch_g = encode_ch(&g_plane);
+        let ch_b = encode_ch(&b_plane);
+        let ch_a = encode_ch(&a_plane);
+
+        let mut layer_info = Vec::new();
+        layer_info.extend_from_slice(&(-1i16).to_be_bytes());
+        layer_info.extend_from_slice(&0i32.to_be_bytes()); // top
+        layer_info.extend_from_slice(&0i32.to_be_bytes()); // left
+        layer_info.extend_from_slice(&(h as i32).to_be_bytes()); // bottom
+        layer_info.extend_from_slice(&(w as i32).to_be_bytes()); // right
+        layer_info.extend_from_slice(&4u16.to_be_bytes());
+        for (cid, data) in [(-1i16, &ch_a), (0, &ch_r), (1, &ch_g), (2, &ch_b)] {
+            layer_info.extend_from_slice(&cid.to_be_bytes());
+            layer_info.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        layer_info.extend_from_slice(b"8BIM");
+        layer_info.extend_from_slice(blend_key);
+        layer_info.extend_from_slice(&[255, 0, 0, 0]);
+
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes()); // mask len
+        extra.extend_from_slice(&0u32.to_be_bytes()); // ranges len
+        push_pascal_4pad(&mut extra, "ZipLayer");
+        for (tag, body) in extra_blocks {
+            extra.extend_from_slice(b"8BIM");
+            extra.extend_from_slice(*tag);
+            extra.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            extra.extend_from_slice(body);
+            if body.len() % 2 != 0 {
+                extra.push(0);
+            }
+        }
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+        layer_info.extend_from_slice(&ch_a);
+        layer_info.extend_from_slice(&ch_r);
+        layer_info.extend_from_slice(&ch_g);
+        layer_info.extend_from_slice(&ch_b);
+
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&4u16.to_be_bytes());
+        psd.extend_from_slice(&h.to_be_bytes());
+        psd.extend_from_slice(&w.to_be_bytes());
+        psd.extend_from_slice(&8u16.to_be_bytes());
+        psd.extend_from_slice(&3u16.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data
+        psd.extend_from_slice(&0u32.to_be_bytes()); // resources
+        let mut lm = Vec::new();
+        lm.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+        lm.extend_from_slice(&layer_info);
+        psd.extend_from_slice(&(lm.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&lm);
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd
+    };
+
+    // 1. Both compression=2 (ZIP) and compression=3 (ZIP + horizontal prediction) preserve layers & exact pixels.
+    for comp in [2u16, 3u16] {
+        let psd = build_zip_psd(comp, &[], b"norm", false);
+        let outcome = import_psd_bytes_with_report(&psd, "fallback").unwrap();
+        assert!(outcome.report.warnings.is_empty(), "clean ZIP PSD should emit no warnings");
+        let layer = &outcome.document.layers[&outcome.document.active];
+        assert_eq!(layer.info.name, "ZipLayer");
+        // Pixel (7, 5): r=(77+25)=102, g=(21+85)=106, b=90, a=255
+        assert_eq!(read_doc_pixel(&outcome.document, 7, 5), [102, 106, 90, 255]);
+        // Pixel (2, 1): r=27, g=23, b=90, a=128 -> premul
+        let exp_r = ((27u32 * 128 + 127) / 255) as u8;
+        let exp_g = ((23u32 * 128 + 127) / 255) as u8;
+        let exp_b = ((90u32 * 128 + 127) / 255) as u8;
+        assert_eq!(read_doc_pixel(&outcome.document, 2, 1), [exp_r, exp_g, exp_b, 128]);
+    }
+
+    // 2. Oversized ZIP decompression bomb is rejected cleanly.
+    let bomb = build_zip_psd(2, &[], b"norm", true);
+    assert!(matches!(import_psd_bytes(&bomb, "bomb"), Err(IoError::Format(_))));
+
+    // 3. Semantic downgrades (TySh, SoLd, lfx2, vmsk) and unknown blend mode ("vLit") surface in ImportReport.
+    let downgraded = build_zip_psd(
+        2,
+        &[(b"TySh", &[0; 4]), (b"SoLd", &[0; 4]), (b"lfx2", &[0; 4]), (b"vmsk", &[0; 4])],
+        b"vLit",
+        false,
+    );
+    let outcome = import_psd_bytes_with_report(&downgraded, "fallback").unwrap();
+    assert_eq!(outcome.document.layers[&outcome.document.active].info.blend, BlendMode::Normal);
+    assert!(outcome.report.warnings.contains(&ImportWarning::PsdSemanticDowngrade {
+        text_layers: 1,
+        smart_objects: 1,
+        fill_layers: 0,
+        adjustment_layers: 0,
+        layer_styles: 1,
+        vector_masks: 1,
+    }));
+    assert!(outcome.report.warnings.contains(&ImportWarning::PsdUnknownBlendModes {
+        count: 1,
+        keys: vec!["vLit".into()],
+    }));
+    let summary = outcome.report.user_summary_zh().unwrap();
+    assert!(summary.contains("1 个文字图层已栅格化"));
+    assert!(summary.contains("1 个智能对象已栅格化"));
+    assert!(summary.contains("1 个不支持的混合模式已转为正常"));
+
+    for tag in [b"SoLE", b"plLd", b"PlLd"] {
+        let psd = build_zip_psd(2, &[(tag, &[0; 4])], b"norm", false);
+        let outcome = import_psd_bytes_with_report(&psd, "smart").unwrap();
+        assert!(outcome.report.warnings.iter().any(|warning| matches!(
+            warning, ImportWarning::PsdSemanticDowngrade { smart_objects: 1, .. }
+        )));
+    }
+
+    // 4. 16-bit PSD fails fast with IoError::Unsupported.
+    let mut psd16 = build_zip_psd(2, &[], b"norm", false);
+    psd16[22..24].copy_from_slice(&16u16.to_be_bytes());
+    assert!(matches!(import_psd_bytes(&psd16, "16bit"), Err(IoError::Unsupported(_))));
+}
+
+#[test]
+fn issue_27_psd_composite_fallback_respects_merged_alpha_and_unmattes_white() {
+    let build_fallback_psd = |raw_layer_count: i16, rgb: [u8; 3], ch3: u8| -> Vec<u8> {
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&4u16.to_be_bytes()); // RGB + 1 extra channel
+        psd.extend_from_slice(&4u32.to_be_bytes()); // height
+        psd.extend_from_slice(&4u32.to_be_bytes()); // width
+        psd.extend_from_slice(&8u16.to_be_bytes());
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data
+        psd.extend_from_slice(&0u32.to_be_bytes()); // resources
+        // Layer info with 1 malformed layer header so it falls back cleanly while preserving raw_layer_count sign.
+        let mut layer_info = Vec::new();
+        layer_info.extend_from_slice(&raw_layer_count.to_be_bytes());
+        layer_info.extend_from_slice(&[0u8; 4]); // truncated header -> triggers fallback
+        let mut lm = Vec::new();
+        lm.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+        lm.extend_from_slice(&layer_info);
+        psd.extend_from_slice(&(lm.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&lm);
+        // Raw Image Data section: 4 planes of 4x4
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd.extend_from_slice(&[rgb[0]; 16]);
+        psd.extend_from_slice(&[rgb[1]; 16]);
+        psd.extend_from_slice(&[rgb[2]; 16]);
+        psd.extend_from_slice(&[ch3; 16]);
+        psd
+    };
+
+    // Case A: raw_layer_count < 0 => channel 3 is merged transparency & RGB is white-matted.
+    // Straight red (255,0,0) at alpha=128 matted on white => (255, 127, 127), alpha=128.
+    // Un-matted premultiplied result must be (128, 0, 0, 128) with zero white halo!
+    let transparent_psd = build_fallback_psd(-1, [255, 127, 127], 128);
+    let outcome = import_psd_bytes_with_report(&transparent_psd, "trans").unwrap();
+    assert!(outcome
+        .report
+        .warnings
+        .iter()
+        .any(|w| matches!(w, ImportWarning::PsdFlattenedFallback { .. })));
+    assert_eq!(read_doc_pixel(&outcome.document, 1, 1), [128, 0, 0, 128]);
+
+    // Valid composite-only files with an empty layer-info and global mask section.
+    // A tag-like string in an unrelated block must leave the fourth plane opaque.
+    for tagged in [false, true] {
+        let mut section = vec![0; 8];
+        section.extend_from_slice(b"8BIMtest");
+        section.extend_from_slice(&9u32.to_be_bytes());
+        section.extend_from_slice(b"!8BIMMtrn");
+        section.extend_from_slice(&[0; 3]);
+        if tagged {
+            section.extend_from_slice(b"8BIMMtrn");
+            section.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let mut psd = transparent_psd[..34].to_vec();
+        psd.extend_from_slice(&(section.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&section);
+        psd.extend_from_slice(&transparent_psd[transparent_psd.len() - 66..]);
+        let doc = import_psd_bytes(&psd, "global tags").unwrap();
+        let expected = if tagged { [128, 0, 0, 128] } else { [255, 127, 127, 255] };
+        assert_eq!(read_doc_pixel(&doc, 1, 1), expected);
+    }
+
+    // Case B: raw_layer_count > 0 => channel 3 is a spot/saved-selection channel (value 0), NOT transparency.
+    // Document must stay opaque (200, 100, 50, 255).
+    let spot_psd = build_fallback_psd(1, [200, 100, 50], 0);
+    let spot_doc = import_psd_bytes(&spot_psd, "spot").unwrap();
+    assert_eq!(read_doc_pixel(&spot_doc, 1, 1), [200, 100, 50, 255]);
+}
+
+#[test]
+fn issue_28_psd_lsct_pass_through_and_macos_compat_manifest() {
+    let make_lsct_with_blend = |div: u32, key: &[u8; 4]| -> Vec<u8> {
+        let mut blk = Vec::new();
+        blk.extend_from_slice(b"8BIMlsct");
+        blk.extend_from_slice(&12u32.to_be_bytes());
+        blk.extend_from_slice(&div.to_be_bytes());
+        blk.extend_from_slice(b"8BIM");
+        blk.extend_from_slice(key);
+        blk
+    };
+
+    // Build PSD with outer group blend_key="norm" and lsct blend="pass", containing a Multiply child.
+    let mut layer_info = Vec::new();
+    layer_info.extend_from_slice(&3i16.to_be_bytes());
+
+    // Record 0: </Layer group>
+    {
+        layer_info.extend_from_slice(&[0u8; 16]);
+        layer_info.extend_from_slice(&0u16.to_be_bytes());
+        layer_info.extend_from_slice(b"8BIMnorm");
+        layer_info.extend_from_slice(&[255, 0, 0, 0]);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        push_pascal_4pad(&mut extra, "</Layer group>");
+        extra.extend_from_slice(b"8BIMlsct");
+        extra.extend_from_slice(&4u32.to_be_bytes());
+        extra.extend_from_slice(&3u32.to_be_bytes());
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+    }
+    // Record 1: Paint child with Multiply
+    {
+        layer_info.extend_from_slice(&[0u8; 16]);
+        layer_info.extend_from_slice(&0u16.to_be_bytes());
+        layer_info.extend_from_slice(b"8BIMmul ");
+        layer_info.extend_from_slice(&[255, 0, 0, 0]);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        push_pascal_4pad(&mut extra, "Child");
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+    }
+    // Record 2: Group header with outer "norm" but lsct "pass"
+    {
+        layer_info.extend_from_slice(&[0u8; 16]);
+        layer_info.extend_from_slice(&0u16.to_be_bytes());
+        layer_info.extend_from_slice(b"8BIMnorm");
+        layer_info.extend_from_slice(&[255, 0, 0, 0]);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        extra.extend_from_slice(&0u32.to_be_bytes());
+        push_pascal_4pad(&mut extra, "PassGroup");
+        extra.extend_from_slice(&make_lsct_with_blend(1, b"pass"));
+        layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        layer_info.extend_from_slice(&extra);
+    }
+
+    let mut psd = Vec::new();
+    psd.extend_from_slice(b"8BPS");
+    psd.extend_from_slice(&1u16.to_be_bytes());
+    psd.extend_from_slice(&[0u8; 6]);
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&16u32.to_be_bytes());
+    psd.extend_from_slice(&16u32.to_be_bytes());
+    psd.extend_from_slice(&8u16.to_be_bytes());
+    psd.extend_from_slice(&3u16.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    psd.extend_from_slice(&0u32.to_be_bytes());
+    let mut lm = Vec::new();
+    lm.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+    lm.extend_from_slice(&layer_info);
+    psd.extend_from_slice(&(lm.len() as u32).to_be_bytes());
+    psd.extend_from_slice(&lm);
+    psd.extend_from_slice(&0u16.to_be_bytes());
+
+    let outcome = import_psd_bytes_with_report(&psd, "test").unwrap();
+    assert!(outcome.report.warnings.is_empty(), "\"pass\" must not be flagged as unknown blend");
+    let group_id = outcome.document.roots[0];
+    let group = &outcome.document.layers[&group_id];
+    assert_eq!(group.info.kind, LayerKind::Group);
+    assert!(group.info.pass_through);
+    assert_eq!(group.info.blend, BlendMode::Normal);
+
+    // Round-trip through .inkstone preserves pass_through.
+    let dir = TempDir::new().unwrap();
+    let p_pass = dir.path().join("pass.inkstone");
+    write_inkstone(&outcome.document, &p_pass).unwrap();
+    let reloaded = read_inkstone(&p_pass).unwrap();
+    assert!(reloaded.layers[&group_id].info.pass_through);
+
+    // Non-pass-through document omits "passThrough" from JSON manifest for macOS byte-compat.
+    let plain = PaintingDocument::blank(64, 64, true, CanvasColorSpace::SRgb, 300).unwrap();
+    let p_plain = dir.path().join("plain.inkstone");
+    write_inkstone(&plain, &p_plain).unwrap();
+    let raw_bytes = fs::read(&p_plain).unwrap();
+    let manifest_len = read_u32_le(&raw_bytes, MAGIC_V2.len()) as usize;
+    let manifest_str =
+        std::str::from_utf8(&raw_bytes[MAGIC_V2.len() + 4..MAGIC_V2.len() + 4 + manifest_len])
+            .unwrap();
+    assert!(!manifest_str.contains("passThrough"));
+}
+
+#[test]
+fn issue_33_and_34_streaming_jpeg_error_safety_and_all_format_dpi_roundtrip() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Multi-band (300x300) JPEG error propagation leaves no orphan temp files.
+    let fail_path = dir.path().join("fail.jpg");
+    let res = export_banded(
+        &fail_path,
+        300,
+        300,
+        300,
+        CanvasColorSpace::SRgb,
+        ExportImageFormat::Jpeg,
+        0.9,
+        |y, _, _| {
+            if y > 0 {
+                return Err(IoError::Format("simulated band error".into()));
+            }
+            Ok(())
+        },
+    );
+    assert!(res.is_err());
+    assert!(!fail_path.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // 2. Multi-DPI round-trip across ALL 5 raster formats (PNG, JPEG, TIFF, BMP, WebP).
+    for dpi in [72u32, 96, 150, 600, 1200] {
+        for (ext, fmt) in [
+            ("png", ExportImageFormat::Png),
+            ("jpg", ExportImageFormat::Jpeg),
+            ("tif", ExportImageFormat::Tiff),
+            ("bmp", ExportImageFormat::Bmp),
+            ("webp", ExportImageFormat::Webp),
+        ] {
+            let path = dir.path().join(format!("dpi_{dpi}.{ext}"));
+            export_banded(&path, 16, 16, dpi, CanvasColorSpace::SRgb, fmt, 0.92, |_, _, dst| {
+                for px in dst.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[64, 128, 192, 255]);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let outcome = import_image_with_report(&path).unwrap();
+            assert_eq!(
+                outcome.document.dpi, dpi,
+                "DPI round-trip mismatch for {ext} at {dpi} dpi"
+            );
+            assert!(
+                outcome.report.dpi_explicit,
+                "{ext} at {dpi} dpi must report explicit DPI"
+            );
+        }
+    }
 }

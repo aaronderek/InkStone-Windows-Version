@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use parking_lot::{Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -269,7 +270,7 @@ fn unpack_lzfse_tile(
 
 /// Scans an existing `.inkstone` v2/v3 file to reuse already-compressed tile payloads
 /// whose SHA-256 checksum and decoded contents match. Any error returns an empty cache.
-fn read_reusable_payloads(path: &Path) -> HashMap<[u8; 32], Vec<u8>> {
+fn read_reusable_payloads(path: &Path) -> HashMap<[u8; 32], Arc<[u8]>> {
     let Ok(data) = read_bounded_file(path, MAX_INKSTONE_FILE_BYTES) else {
         return HashMap::new();
     };
@@ -330,38 +331,268 @@ fn read_reusable_payloads(path: &Path) -> HashMap<[u8; 32], Vec<u8>> {
             return HashMap::new();
         }
         owned.extend_from_slice(payload);
-        payloads.insert(digest, owned);
+        payloads.insert(digest, Arc::from(owned.into_boxed_slice()));
     }
     payloads
 }
 
+/// Number of worker threads used per `.inkstone` save. Capped at 16 to bound per-worker
+/// `LzfseEncoder` scratch memory (~600 KiB each) while saturating parallel tile compression.
+fn encode_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
+
+/// Number of tile entries processed per streaming batch (caps peak RAM to O(batch)).
+const ENCODE_BATCH_TILES: usize = 128;
+
+struct TileEntry<'a> {
+    plane: u32,
+    key: TileKey,
+    payload: &'a TilePayload,
+}
+
+#[derive(Clone, Copy)]
+enum PrecomputedTile {
+    Uniform(u32),
+    Hashed([u8; 32]),
+}
+
+struct CompressTask {
+    pixels: Arc<[u8; TILE_BYTES]>,
+    reusable: Option<Arc<[u8]>>,
+}
+
+enum EncodedPayload {
+    Reused(Arc<[u8]>),
+    Compressed(Vec<u8>),
+    Raw(Arc<[u8; TILE_BYTES]>),
+}
+
+impl EncodedPayload {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Reused(arc) => arc.as_ref(),
+            Self::Compressed(vec) => vec.as_slice(),
+            Self::Raw(arc) => arc.as_ref(),
+        }
+    }
+}
+
+enum BatchRecord {
+    /// Header-only record (back-reference or solid color) stored in `inline_arena`.
+    Inline { offset: usize, len: usize },
+    /// Full tile definition (either verified-reused or freshly compressed), written in order.
+    Payload {
+        plane: u32,
+        key: TileKey,
+        digest: [u8; 32],
+        task_idx: usize,
+    },
+}
+
+struct WorkerScratch {
+    lzfse: LzfseEncoder,
+    lzfse_dec: LzfseRingDecoder,
+    packed: Vec<u8>,
+    decoded: Vec<u8>,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            lzfse: LzfseEncoder::default(),
+            lzfse_dec: LzfseRingDecoder::default(),
+            packed: Vec::with_capacity(TILE_BYTES),
+            decoded: Vec::with_capacity(TILE_BYTES + 1),
+        }
+    }
+
+    fn execute_compress(&mut self, task: &CompressTask) -> EncodedPayload {
+        let raw: &[u8] = task.pixels.as_ref();
+        if let Some(existing) = &task.reusable {
+            if unpack_lzfse_tile(existing, &mut self.decoded, &mut self.lzfse_dec).is_ok()
+                && self.decoded.as_slice() == raw
+            {
+                return EncodedPayload::Reused(Arc::clone(existing));
+            }
+        }
+        self.packed.clear();
+        let encode_ok = self.lzfse.encode_bytes(raw, &mut self.packed).is_ok();
+        if encode_ok && !self.packed.is_empty() && self.packed.len() < TILE_BYTES {
+            // Clone exact compressed bytes so `self.packed` retains its TILE_BYTES capacity.
+            EncodedPayload::Compressed(self.packed.clone())
+        } else {
+            EncodedPayload::Raw(Arc::clone(&task.pixels))
+        }
+    }
+}
+
+fn precompute_tile(raw: &[u8]) -> PrecomputedTile {
+    if let Some(uniform) = TilePayload::constant_pixel(raw) {
+        PrecomputedTile::Uniform(uniform)
+    } else {
+        PrecomputedTile::Hashed(Sha256::digest(raw).into())
+    }
+}
+
+enum BatchJob {
+    Precompute {
+        arcs: Vec<Arc<[u8; TILE_BYTES]>>,
+        next: AtomicUsize,
+        out: Mutex<Vec<(usize, PrecomputedTile)>>,
+    },
+    Compress {
+        tasks: Vec<CompressTask>,
+        next: AtomicUsize,
+        out: Mutex<Vec<(usize, EncodedPayload)>>,
+    },
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct PoolState {
+    generation: u64,
+    active_workers: usize,
+    shutdown: bool,
+    job: Option<Arc<BatchJob>>,
+}
+
+struct PoolShutdownGuard<'a>(&'a PoolShared);
+
+impl Drop for PoolShutdownGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock();
+        st.shutdown = true;
+        st.job = None;
+        self.0.work_cv.notify_all();
+    }
+}
+
+struct WorkerCompletionGuard<'a>(&'a PoolShared);
+
+impl Drop for WorkerCompletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock();
+        st.active_workers = st.active_workers.saturating_sub(1);
+        if st.active_workers == 0 {
+            self.0.done_cv.notify_one();
+        }
+    }
+}
+
+impl PoolShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                active_workers: 0,
+                shutdown: false,
+                job: None,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn worker_loop(&self) {
+        let mut scratch = WorkerScratch::new();
+        let mut seen_gen = 0u64;
+        loop {
+            let next_job = {
+                let mut st = self.state.lock();
+                while st.generation == seen_gen && !st.shutdown {
+                    self.work_cv.wait(&mut st);
+                }
+                if st.shutdown {
+                    return;
+                }
+                seen_gen = st.generation;
+                st.job.clone()
+            };
+            let _done_guard = WorkerCompletionGuard(self);
+            if let Some(job) = next_job {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.as_ref() {
+                    BatchJob::Precompute { arcs, next, out } => {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= arcs.len() {
+                                break;
+                            }
+                            local.push((idx, precompute_tile(arcs[idx].as_ref())));
+                        }
+                        if !local.is_empty() {
+                            out.lock().extend(local);
+                        }
+                    }
+                    BatchJob::Compress { tasks, next, out } => {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= tasks.len() {
+                                break;
+                            }
+                            local.push((idx, scratch.execute_compress(&tasks[idx])));
+                        }
+                        if !local.is_empty() {
+                            out.lock().extend(local);
+                        }
+                    }
+                }));
+                drop(job);
+            }
+            drop(_done_guard);
+        }
+    }
+
+    fn run_job(&self, worker_count: usize, job: Arc<BatchJob>) {
+        {
+            let mut st = self.state.lock();
+            st.generation += 1;
+            st.active_workers = worker_count;
+            st.job = Some(job);
+            self.work_cv.notify_all();
+        }
+        let mut st = self.state.lock();
+        while st.active_workers > 0 {
+            self.done_cv.wait(&mut st);
+        }
+        st.job = None;
+    }
+}
+
 struct TileEncoder {
-    reusable: HashMap<[u8; 32], Vec<u8>>,
+    reusable: HashMap<[u8; 32], Arc<[u8]>>,
     /// Pointer identity cache for shared `Arc<[u8; TILE_BYTES]>` tiles. `None` = transparent (omitted).
     objects: HashMap<usize, Option<u32>>,
     colors: HashMap<u32, u32>,
     hashes: HashMap<[u8; 32], Vec<(u32, Arc<[u8; TILE_BYTES]>)>>,
     definitions: u32,
-    lzfse: LzfseEncoder,
-    lzfse_dec: LzfseRingDecoder,
-    packed: Vec<u8>,
-    decoded: Vec<u8>,
-    scratch_solid: Vec<u8>,
+    inline_arena: Vec<u8>,
+    batch_records: Vec<BatchRecord>,
+    batch_tasks: Vec<CompressTask>,
+    serial_scratch: Option<WorkerScratch>,
 }
 
 impl TileEncoder {
-    fn new(reusable: HashMap<[u8; 32], Vec<u8>>) -> Self {
+    fn new(reusable: HashMap<[u8; 32], Arc<[u8]>>, need_serial_scratch: bool) -> Self {
         Self {
             reusable,
             objects: HashMap::new(),
             colors: HashMap::new(),
             hashes: HashMap::new(),
             definitions: 0,
-            lzfse: LzfseEncoder::default(),
-            lzfse_dec: LzfseRingDecoder::default(),
-            packed: Vec::with_capacity(TILE_BYTES),
-            decoded: Vec::with_capacity(TILE_BYTES + 1),
-            scratch_solid: Vec::new(),
+            inline_arena: Vec::with_capacity(ENCODE_BATCH_TILES * 20),
+            batch_records: Vec::with_capacity(ENCODE_BATCH_TILES),
+            batch_tasks: Vec::with_capacity(ENCODE_BATCH_TILES),
+            serial_scratch: need_serial_scratch.then(WorkerScratch::new),
         }
     }
 
@@ -374,125 +605,224 @@ impl TileEncoder {
         Ok(id)
     }
 
-    fn encode_tile<W: Write>(
-        &mut self,
-        payload: &TilePayload,
-        plane: u32,
-        key: TileKey,
-        out: &mut W,
-    ) -> IoResult<bool> {
-        match payload {
-            TilePayload::Solid(rgba) => {
-                if *rgba == 0 {
-                    return Ok(false);
-                }
-                out.write_all(&plane.to_le_bytes())?;
-                out.write_all(&key.x.to_le_bytes())?;
-                out.write_all(&key.y.to_le_bytes())?;
-                if let Some(&existing) = self.colors.get(rgba) {
-                    out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
-                } else {
-                    let id = self.alloc_id()?;
-                    self.colors.insert(*rgba, id);
-                    out.write_all(&0u32.to_le_bytes())?;
-                    out.write_all(&rgba.to_le_bytes())?;
-                }
-                Ok(true)
-            }
-            TilePayload::Pixels(arc) => {
-                let ptr = Arc::as_ptr(arc) as usize;
-                if let Some(cached) = self.objects.get(&ptr) {
-                    return match cached {
-                        None => Ok(false),
-                        Some(existing) => {
-                            out.write_all(&plane.to_le_bytes())?;
-                            out.write_all(&key.x.to_le_bytes())?;
-                            out.write_all(&key.y.to_le_bytes())?;
-                            out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
-                            Ok(true)
-                        }
-                    };
-                }
+    #[inline]
+    fn push_ref(&mut self, plane: u32, key: TileKey, code: u32) {
+        let offset = self.inline_arena.len();
+        self.inline_arena.extend_from_slice(&plane.to_le_bytes());
+        self.inline_arena.extend_from_slice(&key.x.to_le_bytes());
+        self.inline_arena.extend_from_slice(&key.y.to_le_bytes());
+        self.inline_arena.extend_from_slice(&code.to_le_bytes());
+        self.batch_records.push(BatchRecord::Inline { offset, len: 16 });
+    }
 
-                let raw: &[u8] = arc.as_ref();
-                if let Some(uniform) = TilePayload::constant_pixel(raw) {
-                    if uniform == 0 {
-                        self.objects.insert(ptr, None);
-                        return Ok(false);
+    #[inline]
+    fn push_solid_def(&mut self, plane: u32, key: TileKey, rgba: u32) {
+        let offset = self.inline_arena.len();
+        self.inline_arena.extend_from_slice(&plane.to_le_bytes());
+        self.inline_arena.extend_from_slice(&key.x.to_le_bytes());
+        self.inline_arena.extend_from_slice(&key.y.to_le_bytes());
+        self.inline_arena.extend_from_slice(&0u32.to_le_bytes());
+        self.inline_arena.extend_from_slice(&rgba.to_le_bytes());
+        self.batch_records.push(BatchRecord::Inline { offset, len: 20 });
+    }
+
+    /// Processes one batch of tile entries in exact submission order and streams the
+    /// finished binary records straight into `out` (O(batch) peak memory).
+    fn encode_batch<W: Write>(
+        &mut self,
+        batch: &[TileEntry<'_>],
+        pool: Option<(&PoolShared, usize)>,
+        out: &mut W,
+    ) -> IoResult<u32> {
+        self.inline_arena.clear();
+        self.batch_records.clear();
+        self.batch_tasks.clear();
+
+        // Stage A: precompute `constant_pixel` + `Sha256` for unseen unique `Pixels` Arcs.
+        let mut unique_arcs: Vec<Arc<[u8; TILE_BYTES]>> = Vec::new();
+        let mut ptr_to_idx: HashMap<usize, usize> = HashMap::new();
+        for entry in batch {
+            if let TilePayload::Pixels(arc) = entry.payload {
+                let ptr = Arc::as_ptr(arc) as usize;
+                if !self.objects.contains_key(&ptr) && !ptr_to_idx.contains_key(&ptr) {
+                    let idx = unique_arcs.len();
+                    ptr_to_idx.insert(ptr, idx);
+                    unique_arcs.push(Arc::clone(arc));
+                }
+            }
+        }
+
+        let precomputed: Vec<PrecomputedTile> = if unique_arcs.is_empty() {
+            Vec::new()
+        } else if let Some((shared, workers)) = pool.filter(|&(_, w)| w > 1 && unique_arcs.len() >= 2) {
+            let count = unique_arcs.len();
+            let job = Arc::new(BatchJob::Precompute {
+                arcs: unique_arcs,
+                next: AtomicUsize::new(0),
+                out: Mutex::new(Vec::with_capacity(count)),
+            });
+            shared.run_job(workers, Arc::clone(&job));
+            let mut results = match Arc::try_unwrap(job) {
+                Ok(BatchJob::Precompute { out, .. }) => out.into_inner(),
+                _ => unreachable!("all workers finished before run_job returned"),
+            };
+            results.sort_unstable_by_key(|(idx, _)| *idx);
+            if results.len() != count {
+                return Err(IoError::Io(std::io::Error::other(
+                    "parallel tile precompute failed",
+                )));
+            }
+            results.into_iter().map(|(_, v)| v).collect()
+        } else {
+            unique_arcs
+                .iter()
+                .map(|arc| precompute_tile(arc.as_ref()))
+                .collect()
+        };
+
+        // Stage B: sequential deterministic deduplication & ID assignment in submission order.
+        let mut written_count: u32 = 0;
+        for entry in batch {
+            let plane = entry.plane;
+            let key = entry.key;
+            match entry.payload {
+                TilePayload::Solid(rgba) => {
+                    if *rgba == 0 {
+                        continue;
                     }
+                    if let Some(&existing) = self.colors.get(rgba) {
+                        self.push_ref(plane, key, REFERENCE_BIT | existing);
+                    } else {
+                        let id = self.alloc_id()?;
+                        self.colors.insert(*rgba, id);
+                        self.push_solid_def(plane, key, *rgba);
+                    }
+                    written_count += 1;
+                }
+                TilePayload::Pixels(arc) => {
+                    let ptr = Arc::as_ptr(arc) as usize;
+                    if let Some(cached) = self.objects.get(&ptr) {
+                        if let Some(existing) = cached {
+                            self.push_ref(plane, key, REFERENCE_BIT | *existing);
+                            written_count += 1;
+                        }
+                        continue;
+                    }
+
+                    let pre = precomputed[ptr_to_idx[&ptr]];
+                    match pre {
+                        PrecomputedTile::Uniform(0) => {
+                            self.objects.insert(ptr, None);
+                            continue;
+                        }
+                        PrecomputedTile::Uniform(uniform) => {
+                            if let Some(&existing) = self.colors.get(&uniform) {
+                                self.objects.insert(ptr, Some(existing));
+                                self.push_ref(plane, key, REFERENCE_BIT | existing);
+                            } else {
+                                let id = self.alloc_id()?;
+                                self.colors.insert(uniform, id);
+                                self.objects.insert(ptr, Some(id));
+                                self.push_solid_def(plane, key, uniform);
+                            }
+                            written_count += 1;
+                            continue;
+                        }
+                        PrecomputedTile::Hashed(digest) => {
+                            let raw: &[u8] = arc.as_ref();
+                            let mut dup_id = None;
+                            if let Some(candidates) = self.hashes.get(&digest) {
+                                for (existing_id, other_arc) in candidates {
+                                    if other_arc.as_ref() == raw {
+                                        dup_id = Some(*existing_id);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(existing_id) = dup_id {
+                                self.objects.insert(ptr, Some(existing_id));
+                                self.push_ref(plane, key, REFERENCE_BIT | existing_id);
+                                written_count += 1;
+                                continue;
+                            }
+
+                            let id = self.alloc_id()?;
+                            self.objects.insert(ptr, Some(id));
+                            self.hashes
+                                .entry(digest)
+                                .or_default()
+                                .push((id, Arc::clone(arc)));
+
+                            let task_idx = self.batch_tasks.len();
+                            self.batch_tasks.push(CompressTask {
+                                pixels: Arc::clone(arc),
+                                reusable: self.reusable.get(&digest).map(Arc::clone),
+                            });
+                            self.batch_records.push(BatchRecord::Payload {
+                                plane,
+                                key,
+                                digest,
+                                task_idx,
+                            });
+                            written_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage C: compress (and/or verify reusable) tile payloads in parallel.
+        let tasks = std::mem::take(&mut self.batch_tasks);
+        let payloads: Vec<EncodedPayload> = if tasks.is_empty() {
+            Vec::new()
+        } else if let Some((shared, workers)) = pool.filter(|&(_, w)| w > 1 && tasks.len() >= 2) {
+            let count = tasks.len();
+            let job = Arc::new(BatchJob::Compress {
+                tasks,
+                next: AtomicUsize::new(0),
+                out: Mutex::new(Vec::with_capacity(count)),
+            });
+            shared.run_job(workers, Arc::clone(&job));
+            let mut results = match Arc::try_unwrap(job) {
+                Ok(BatchJob::Compress { out, .. }) => out.into_inner(),
+                _ => unreachable!("all workers finished before run_job returned"),
+            };
+            results.sort_unstable_by_key(|(idx, _)| *idx);
+            if results.len() != count {
+                return Err(IoError::Io(std::io::Error::other(
+                    "parallel tile compression failed",
+                )));
+            }
+            results.into_iter().map(|(_, p)| p).collect()
+        } else {
+            let scratch = self.serial_scratch.get_or_insert_with(WorkerScratch::new);
+            tasks.iter().map(|t| scratch.execute_compress(t)).collect()
+        };
+
+        // Stage D: stream finished records in exact submission order straight to `out`.
+        for record in &self.batch_records {
+            match *record {
+                BatchRecord::Inline { offset, len } => {
+                    out.write_all(&self.inline_arena[offset..offset + len])?;
+                }
+                BatchRecord::Payload {
+                    plane,
+                    key,
+                    digest,
+                    task_idx,
+                } => {
+                    let bytes = payloads[task_idx].as_bytes();
                     out.write_all(&plane.to_le_bytes())?;
                     out.write_all(&key.x.to_le_bytes())?;
                     out.write_all(&key.y.to_le_bytes())?;
-                    if let Some(&existing) = self.colors.get(&uniform) {
-                        self.objects.insert(ptr, Some(existing));
-                        out.write_all(&(REFERENCE_BIT | existing).to_le_bytes())?;
-                    } else {
-                        let id = self.alloc_id()?;
-                        self.colors.insert(uniform, id);
-                        self.objects.insert(ptr, Some(id));
-                        out.write_all(&0u32.to_le_bytes())?;
-                        out.write_all(&uniform.to_le_bytes())?;
-                    }
-                    return Ok(true);
-                }
-
-                let digest: [u8; 32] = Sha256::digest(raw).into();
-                if let Some(candidates) = self.hashes.get(&digest) {
-                    for (existing_id, other_arc) in candidates {
-                        if other_arc.as_ref() == raw {
-                            self.objects.insert(ptr, Some(*existing_id));
-                            out.write_all(&plane.to_le_bytes())?;
-                            out.write_all(&key.x.to_le_bytes())?;
-                            out.write_all(&key.y.to_le_bytes())?;
-                            out.write_all(&(REFERENCE_BIT | *existing_id).to_le_bytes())?;
-                            return Ok(true);
-                        }
-                    }
-                }
-
-                let id = self.alloc_id()?;
-                self.objects.insert(ptr, Some(id));
-                self.hashes
-                    .entry(digest)
-                    .or_default()
-                    .push((id, Arc::clone(arc)));
-
-                out.write_all(&plane.to_le_bytes())?;
-                out.write_all(&key.x.to_le_bytes())?;
-                out.write_all(&key.y.to_le_bytes())?;
-
-                // Check reusable payload from existing file first.
-                let mut reused = false;
-                if let Some(existing_encoded) = self.reusable.get(&digest) {
-                    if unpack_lzfse_tile(existing_encoded, &mut self.decoded, &mut self.lzfse_dec)
-                        .is_ok()
-                        && self.decoded.as_slice() == raw
-                    {
-                        out.write_all(&(existing_encoded.len() as u32).to_le_bytes())?;
-                        out.write_all(&digest)?;
-                        out.write_all(existing_encoded)?;
-                        reused = true;
-                    }
-                }
-
-                if !reused {
-                    self.packed.clear();
-                    let encode_ok = self.lzfse.encode_bytes(raw, &mut self.packed).is_ok();
-                    let payload_slice: &[u8] =
-                        if encode_ok && !self.packed.is_empty() && self.packed.len() < TILE_BYTES {
-                            &self.packed
-                        } else {
-                            raw
-                        };
-                    out.write_all(&(payload_slice.len() as u32).to_le_bytes())?;
+                    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
                     out.write_all(&digest)?;
-                    out.write_all(payload_slice)?;
+                    out.write_all(bytes)?;
                 }
-
-                let _ = &self.scratch_solid;
-                Ok(true)
             }
         }
+
+        Ok(written_count)
     }
 }
 
@@ -651,6 +981,14 @@ impl Drop for TempFileGuard {
 /// Reuses matching compressed payloads when overwriting an existing `.inkstone` file,
 /// writes to a hidden temporary file in the same directory, fsyncs, and atomically replaces `path`.
 pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
+    write_inkstone_with_workers(doc, path, encode_workers())
+}
+
+fn write_inkstone_with_workers(
+    doc: &PaintingDocument,
+    path: &Path,
+    max_workers: usize,
+) -> IoResult<()> {
     doc.validate()?;
 
     let mut layers: Vec<&LayerData> = doc.layers.values().collect();
@@ -710,18 +1048,23 @@ pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
     let count_offset = (header.len() + 4 + json.len()) as u64;
     out.write_all(&0u32.to_le_bytes())?;
 
-    let mut count: u32 = 0;
-    let mut encoder = TileEncoder::new(reusable);
     let layer_count = layers.len() as u32;
+    let mut entries: Vec<TileEntry<'_>> = Vec::new();
+    let mut pixel_tile_count: usize = 0;
 
     for (i, layer) in layers.iter().enumerate() {
         let mut keys: Vec<TileKey> = layer.tiles.keys().copied().collect();
         keys.sort();
         for key in keys {
             if let Some(tile) = layer.tiles.get(&key) {
-                if encoder.encode_tile(tile, i as u32, key, &mut out)? {
-                    count += 1;
+                if matches!(tile, TilePayload::Pixels(_)) {
+                    pixel_tile_count += 1;
                 }
+                entries.push(TileEntry {
+                    plane: i as u32,
+                    key,
+                    payload: tile,
+                });
             }
         }
         if let Some(mask) = &layer.layer_mask {
@@ -729,12 +1072,43 @@ pub fn write_inkstone(doc: &PaintingDocument, path: &Path) -> IoResult<()> {
             mkeys.sort();
             for key in mkeys {
                 if let Some(tile) = mask.tiles.get(&key) {
-                    if encoder.encode_tile(tile, i as u32 + layer_count, key, &mut out)? {
-                        count += 1;
+                    if matches!(tile, TilePayload::Pixels(_)) {
+                        pixel_tile_count += 1;
                     }
+                    entries.push(TileEntry {
+                        plane: i as u32 + layer_count,
+                        key,
+                        payload: tile,
+                    });
                 }
             }
         }
+    }
+
+    let worker_count = if max_workers <= 1 || pixel_tile_count < 2 {
+        1
+    } else {
+        max_workers.clamp(1, 16).min(pixel_tile_count)
+    };
+    let mut encoder = TileEncoder::new(reusable, worker_count == 1);
+    let mut count: u32 = 0;
+
+    if worker_count == 1 {
+        for batch in entries.chunks(ENCODE_BATCH_TILES) {
+            count += encoder.encode_batch(batch, None, &mut out)?;
+        }
+    } else {
+        let shared = PoolShared::new();
+        std::thread::scope(|scope| -> IoResult<()> {
+            let _shutdown = PoolShutdownGuard(&shared);
+            for _ in 0..worker_count {
+                scope.spawn(|| shared.worker_loop());
+            }
+            for batch in entries.chunks(ENCODE_BATCH_TILES) {
+                count += encoder.encode_batch(batch, Some((&shared, worker_count)), &mut out)?;
+            }
+            Ok(())
+        })?;
     }
 
     out.flush()?;
@@ -1030,5 +1404,92 @@ mod tests {
 
         let err = read_bounded_file(&path, 512).unwrap_err();
         assert!(matches!(err, IoError::Format(_)), "expected Format error, got {err:?}");
+    }
+
+    #[test]
+    fn parallel_writer_matches_serial_byte_for_byte_on_fresh_and_mixed_reused_overwrite() {
+        let make_pattern_tile = |seed: u8| -> TilePayload {
+            let mut bytes = vec![0u8; TILE_BYTES];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = seed.wrapping_add(((i * 7 + (i >> 8)) & 0xFF) as u8);
+            }
+            TilePayload::from_tile_vec(bytes).unwrap().unwrap()
+        };
+        let make_incompressible_tile = |mut state: u32| -> TilePayload {
+            let mut bytes = vec![0u8; TILE_BYTES];
+            for b in &mut bytes {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (state >> 24) as u8;
+            }
+            TilePayload::from_tile_vec(bytes).unwrap().unwrap()
+        };
+
+        let dir = TempDir::new().unwrap();
+        let serial_path = dir.path().join("serial.inkstone");
+        let parallel_path = dir.path().join("parallel.inkstone");
+
+        // Initial document with compressible, incompressible, solid, and duplicated tiles.
+        let mut doc = PaintingDocument::blank(2048, 2048, true, CanvasColorSpace::DisplayP3, 300).unwrap();
+        let active = doc.active;
+        let kept_a = make_pattern_tile(11);
+        let kept_b = make_pattern_tile(42);
+        let kept_raw = make_incompressible_tile(0xDEADBEEF);
+        let old_c = make_pattern_tile(99);
+        {
+            let layer = doc.layers.get_mut(&active).unwrap();
+            layer.tiles.insert(TileKey::new(0, 0), old_c);
+            layer.tiles.insert(TileKey::new(1, 0), kept_a.clone());
+            layer.tiles.insert(TileKey::new(2, 0), kept_b.clone());
+            layer.tiles.insert(TileKey::new(3, 0), kept_raw.clone());
+            layer.tiles.insert(TileKey::new(4, 0), TilePayload::Solid(0xFF11_2233));
+        }
+
+        write_inkstone_with_workers(&doc, &serial_path, 1).unwrap();
+        write_inkstone_with_workers(&doc, &parallel_path, 4).unwrap();
+        assert_eq!(
+            fs::read(&serial_path).unwrap(),
+            fs::read(&parallel_path).unwrap(),
+            "fresh parallel save must be byte-identical to serial save"
+        );
+
+        // Overwrite-save: dirty tile BEFORE reused tiles, interleaved solids, and back-references
+        // to both dirty and reused tiles (the exact case that corrupted PR #24!).
+        let dirty_0 = make_pattern_tile(173);
+        let dirty_0_dup = make_pattern_tile(173); // separate allocation, same content
+        let dirty_raw = make_incompressible_tile(0x12345678);
+        {
+            let layer = doc.layers.get_mut(&active).unwrap();
+            layer.tiles.insert(TileKey::new(0, 0), dirty_0.clone()); // new dirty BEFORE reused!
+            layer.tiles.insert(TileKey::new(1, 0), kept_a.clone()); // reused from disk
+            layer.tiles.insert(TileKey::new(2, 0), dirty_0_dup); // back-ref to dirty_0
+            layer.tiles.insert(TileKey::new(3, 0), kept_a.clone()); // back-ref to reused kept_a
+            layer.tiles.insert(TileKey::new(4, 0), TilePayload::Solid(0xFFAA_BBCC));
+            layer.tiles.insert(TileKey::new(5, 0), kept_b.clone()); // reused from disk
+            layer.tiles.insert(TileKey::new(6, 0), dirty_raw.clone()); // new incompressible
+            layer.tiles.insert(TileKey::new(7, 0), kept_raw.clone()); // reused incompressible
+            layer.tiles.insert(TileKey::new(0, 1), kept_b.clone()); // back-ref to reused kept_b
+            layer.tiles.insert(TileKey::new(1, 1), dirty_raw.clone()); // back-ref to new raw
+            layer.tiles.insert(TileKey::new(2, 1), TilePayload::Solid(0xFFAA_BBCC)); // solid ref
+        }
+
+        write_inkstone_with_workers(&doc, &serial_path, 1).unwrap();
+        write_inkstone_with_workers(&doc, &parallel_path, 4).unwrap();
+        assert_eq!(
+            fs::read(&serial_path).unwrap(),
+            fs::read(&parallel_path).unwrap(),
+            "overwrite parallel save mixing dirty + reused + back-refs must be byte-identical to serial"
+        );
+
+        let loaded = read_inkstone(&parallel_path).unwrap();
+        let tiles = &loaded.layers[&active].tiles;
+        assert_eq!(tiles[&TileKey::new(0, 0)].to_vec(), dirty_0.to_vec());
+        assert_eq!(tiles[&TileKey::new(1, 0)].to_vec(), kept_a.to_vec());
+        assert_eq!(tiles[&TileKey::new(2, 0)].to_vec(), dirty_0.to_vec());
+        assert_eq!(tiles[&TileKey::new(3, 0)].to_vec(), kept_a.to_vec());
+        assert_eq!(tiles[&TileKey::new(5, 0)].to_vec(), kept_b.to_vec());
+        assert_eq!(tiles[&TileKey::new(6, 0)].to_vec(), dirty_raw.to_vec());
+        assert_eq!(tiles[&TileKey::new(7, 0)].to_vec(), kept_raw.to_vec());
+        assert_eq!(tiles[&TileKey::new(0, 1)].to_vec(), kept_b.to_vec());
+        assert_eq!(tiles[&TileKey::new(1, 1)].to_vec(), dirty_raw.to_vec());
     }
 }

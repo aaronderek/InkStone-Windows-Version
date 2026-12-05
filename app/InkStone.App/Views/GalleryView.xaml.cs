@@ -186,7 +186,7 @@ public sealed partial class GalleryView : UserControl
                 Icon = new FontIcon
                 {
                     Glyph = "\uF168",
-                    FontFamily = new FontFamily("Segoe Fluent Icons"),
+                    FontFamily = ResolveSymbolFontFamily(),
                 },
             };
             AutomationProperties.SetName(emptyStackHint, "暂无作品堆叠");
@@ -210,7 +210,7 @@ public sealed partial class GalleryView : UserControl
                     Icon = new FontIcon
                     {
                         Glyph = "\uE8B7",
-                        FontFamily = new FontFamily("Segoe Fluent Icons"),
+                        FontFamily = ResolveSymbolFontFamily(),
                     },
                     InfoBadge = new InfoBadge { Value = stack.Children.Count },
                 };
@@ -243,6 +243,11 @@ public sealed partial class GalleryView : UserControl
 
         _syncingNav = false;
     }
+
+    private static FontFamily ResolveSymbolFontFamily() =>
+        Application.Current.Resources.TryGetValue("SymbolThemeFontFamily", out object? res) && res is FontFamily family
+            ? family
+            : new FontFamily("Segoe Fluent Icons");
 
     internal void RefreshContentOnly()
     {
@@ -712,13 +717,7 @@ public sealed partial class GalleryView : UserControl
             picker.FileTypeFilter.Add(ext);
         }
 
-        nint hwnd = App.MainWindowInstance != null ? WinRT.Interop.WindowNative.GetWindowHandle(App.MainWindowInstance) : 0;
-        if (hwnd != 0)
-        {
-            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-        }
-
-        var files = await picker.PickMultipleFilesAsync();
+        var files = await ModalPickerHost.PickMultipleFilesAsync(picker, source: this, fallback: App.MainWindowInstance);
         if (files == null || files.Count == 0) return false;
         await ImportArtworkFilesAsync(viewModel, files);
         return true;

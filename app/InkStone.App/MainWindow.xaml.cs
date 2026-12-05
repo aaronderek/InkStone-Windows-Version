@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,10 +16,10 @@ using Windows.Graphics;
 using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI.Core;
-using WinRT.Interop;
 using InkStone.App.Models;
 using InkStone.App.Native;
 using InkStone.App.Views;
+using InkStone.App.WhatsNew;
 
 namespace InkStone.App;
 
@@ -33,11 +34,18 @@ public sealed partial class MainWindow : Window
     private bool _closePromptInProgress;
     private bool _isFullscreen;
     private ReferenceImageWindow? _referenceImage;
+    private Task? _startupRecoveryTask;
+    private bool _startupRecoveryScheduled;
+    private readonly bool _skipStartupRecovery;
+    private int _lastRefineExpand;
+    private float _lastRefineFeather;
 
     public MainWindow(StudioViewModel viewModel, bool runDemoStrokes = false)
     {
         InitializeComponent();
         ViewModel = viewModel;
+        string[] launchArgs = Environment.GetCommandLineArgs();
+        _skipStartupRecovery = ShouldSkipStartupRecovery(runDemoStrokes, launchArgs);
         var vaultDialogs = new GalleryVaultDialogs(this, new GalleryVault());
         ViewModel.EnsureGalleryVaultAsync = hasLocked => vaultDialogs.EnsureConfiguredAsync(hasLocked);
         ViewModel.VerifyGalleryVaultAsync = reason => vaultDialogs.UnlockAsync(reason);
@@ -130,7 +138,11 @@ public sealed partial class MainWindow : Window
         };
 
         InitializeShortcuts();
-        InitializeWhatsNew(onOpenShortcutSettings: ShowShortcutManager);
+        WindowRootGrid.Loaded += OnStartupRecoveryWindowLoaded;
+        InitializeWhatsNew(
+            onOpenShortcutSettings: ShowShortcutManager,
+            launchArgs: launchArgs,
+            startupRecoveryGate: EnsureStartupRecoveryStarted);
         SyncChrome();
 
         if (runDemoStrokes)
@@ -258,7 +270,7 @@ public sealed partial class MainWindow : Window
                 Height = (int)ViewModel.DocumentHeight,
                 Dpi = (int)ViewModel.DocumentDpi,
                 ColorSpace = ViewModel.DocumentColorSpace,
-                Paper = true,
+                Paper = ViewModel.Layers.Any(l => l.IsPaper),
             }
             : new CanvasSpec();
 
@@ -271,7 +283,7 @@ public sealed partial class MainWindow : Window
             if (editMode)
             {
                 ViewModel.RenameCurrentDocument(dialog.ResultSpec.Title);
-                ViewModel.RaiseNotification("画布属性已更新");
+                ViewModel.RaiseNotification("画布标题已更新");
             }
             else
             {
@@ -285,12 +297,11 @@ public sealed partial class MainWindow : Window
     private async Task ShowOpenFilePickerAsync()
     {
         var picker = new FileOpenPicker();
-        InitializeWithWindow.Initialize(picker, SwapChainPanelInterop.GetWindowHandle(this));
         picker.FileTypeFilter.Add(".inkstone");
         picker.FileTypeFilter.Add(".psd");
         RasterImagePicker.AddFileTypes(picker);
 
-        var file = await picker.PickSingleFileAsync();
+        var file = await ModalPickerHost.PickSingleFileAsync(picker, fallback: this);
         if (file != null)
         {
             await ViewModel.ImportExternalFileAsync(file.Path);
@@ -321,9 +332,8 @@ public sealed partial class MainWindow : Window
     private async Task<bool> SaveAsAsync(Guid? id, string? path, bool verified)
     {
         var picker = new FileSavePicker { SuggestedFileName = ViewModel.DocumentTitle };
-        InitializeWithWindow.Initialize(picker, SwapChainPanelInterop.GetWindowHandle(this));
         picker.FileTypeChoices.Add("砚绘画稿 (.inkstone)", [".inkstone"]);
-        var file = await picker.PickSaveFileAsync();
+        var file = await ModalPickerHost.PickSaveFileAsync(picker, fallback: this);
         if (file == null || _windowClosed) return false;
 
         string destination = file.Path;
@@ -388,9 +398,8 @@ public sealed partial class MainWindow : Window
         };
 
         var picker = new FileSavePicker { SuggestedFileName = ViewModel.DocumentTitle };
-        InitializeWithWindow.Initialize(picker, SwapChainPanelInterop.GetWindowHandle(this));
         picker.FileTypeChoices.Add(desc, [ext]);
-        var file = await picker.PickSaveFileAsync();
+        var file = await ModalPickerHost.PickSaveFileAsync(picker, fallback: this);
         if (file == null) return;
 
         float q = (float)(qualitySlider.Value / 100.0);
@@ -407,8 +416,22 @@ public sealed partial class MainWindow : Window
             ViewModel.RaiseNotification("请先建立选区");
             return;
         }
-        var expandBox = new NumberBox { Header = "扩展 / 收缩 (px)", Minimum = -64, Maximum = 64, Value = ViewModel.WandExpand, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
-        var featherBox = new NumberBox { Header = "羽化半径 (px)", Minimum = 0, Maximum = 64, Value = ViewModel.WandFeather, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+        var expandBox = new NumberBox
+        {
+            Header = "扩展 / 收缩 (px)",
+            Minimum = -64,
+            Maximum = 64,
+            Value = _lastRefineExpand,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+        };
+        var featherBox = new NumberBox
+        {
+            Header = "羽化半径 (px)",
+            Minimum = 0,
+            Maximum = 64,
+            Value = _lastRefineFeather,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+        };
         var dialog = new ContentDialog
         {
             XamlRoot = WindowRootGrid.XamlRoot,
@@ -420,10 +443,201 @@ public sealed partial class MainWindow : Window
         };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
         {
-            ViewModel.WandExpand = (int)Math.Clamp(expandBox.Value, -64, 64);
-            ViewModel.WandFeather = (float)Math.Clamp(featherBox.Value, 0, 64);
-            ViewModel.RaiseNotification("选区羽化与扩展参数已更新");
+            int expand = double.IsFinite(expandBox.Value) ? (int)Math.Round(Math.Clamp(expandBox.Value, -64, 64)) : 0;
+            float feather = double.IsFinite(featherBox.Value) ? (float)Math.Clamp(featherBox.Value, 0, 64) : 0f;
+            _lastRefineExpand = expand;
+            _lastRefineFeather = feather;
+            if (ViewModel.RefineSelection(expand, feather))
+            {
+                ViewModel.RaiseNotification("已应用选区扩展与羽化");
+            }
         }
+    }
+
+    // ── Startup Crash Recovery (Issue #54 P0) ────────────────────────────────
+    private void OnStartupRecoveryWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        WindowRootGrid.Loaded -= OnStartupRecoveryWindowLoaded;
+        if (_windowClosed || _startupRecoveryScheduled) return;
+        _startupRecoveryScheduled = true;
+        _ = EnsureStartupRecoveryStarted();
+    }
+
+    private Task EnsureStartupRecoveryStarted()
+    {
+        if (_skipStartupRecovery || _windowClosed)
+        {
+            return Task.CompletedTask;
+        }
+        return _startupRecoveryTask ??= RunStartupRecoveryAsync();
+    }
+
+    private async Task RunStartupRecoveryAsync()
+    {
+        if (_windowClosed || !ViewModel.Session.IsNativeLoaded) return;
+
+        IReadOnlyList<DiscoveredRecoveryEntry> entries;
+        try
+        {
+            entries = await Task.Run(ViewModel.DiscoverStartupRecoveryEntries);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (entries.Count == 0 || _windowClosed || WindowRootGrid.XamlRoot == null) return;
+
+        // Wait until first frame settles before displaying the recovery prompt.
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () => tcs.TrySetResult())) return;
+        await tcs.Task;
+        if (_windowClosed || WindowRootGrid.XamlRoot == null) return;
+
+        var latest = entries[0];
+        bool isLocked = ViewModel.IsRecoveryEntryLocked(latest);
+        bool anyLocked = isLocked || entries.Skip(1).Any(ViewModel.IsRecoveryEntryLocked);
+        string displayTitle = isLocked ? "已锁定的私密画稿" : latest.Metadata.Title;
+        string savedTime = latest.Metadata.SavedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        string dimensions = latest.Metadata.Width > 0 && latest.Metadata.Height > 0
+            ? $"{latest.Metadata.Width} × {latest.Metadata.Height} px"
+            : "未知尺寸";
+
+        string summaryText =
+            $"检测到上次异常退出前自动保存的未保存画稿：\n\n" +
+            $"作品：{displayTitle}\n" +
+            $"规格：{dimensions}\n" +
+            $"自动保存时间：{savedTime}";
+        if (isLocked)
+        {
+            summaryText += "\n\n此画稿受作品库保险箱保护，恢复、另存或清理前需要验证密码或 Windows Hello。";
+        }
+        else if (anyLocked)
+        {
+            summaryText += "\n\n较早的恢复副本中包含受作品库保险箱保护的画稿，清理全部副本前需要验证密码或 Windows Hello。";
+        }
+        if (entries.Count > 1)
+        {
+            summaryText += $"\n（共发现 {entries.Count} 份恢复副本，将优先处理最新一份。）";
+        }
+
+        ViewModel.StartupRecoveryPromptActive = true;
+        try
+        {
+            bool choseSaveCopy = false;
+            var saveCopyButton = new Button
+            {
+                Content = "另存为副本…",
+                HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            var contentPanel = new StackPanel { Spacing = 10 };
+            contentPanel.Children.Add(new TextBlock
+            {
+                Text = summaryText,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            contentPanel.Children.Add(saveCopyButton);
+
+            var dialog = new ContentDialog
+            {
+                XamlRoot = WindowRootGrid.XamlRoot,
+                Title = "恢复未保存的画稿？",
+                Content = contentPanel,
+                PrimaryButtonText = "恢复画稿",
+                SecondaryButtonText = entries.Count > 1 ? "丢弃全部副本" : "丢弃副本",
+                CloseButtonText = "稍后决定",
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            saveCopyButton.Click += (_, _) =>
+            {
+                choseSaveCopy = true;
+                dialog.Hide();
+            };
+
+            ContentDialogResult decision = await dialog.ShowAsync();
+            if (_windowClosed) return;
+
+            if (choseSaveCopy)
+            {
+                string? destination = await ModalPickerHost.PickRecoveryCopyPathAsync(this);
+                if (destination == null || _windowClosed) return;
+                await ViewModel.SaveRecoveryEntryCopyAsync(latest, destination);
+                return;
+            }
+
+            if (decision == ContentDialogResult.Primary)
+            {
+                await ViewModel.RestoreRecoveryEntryAsync(latest);
+                return;
+            }
+
+            if (decision == ContentDialogResult.Secondary)
+            {
+                if (await ViewModel.DiscardRecoveryEntriesAsync(entries))
+                    ViewModel.RaiseNotification("已清理未保存的恢复副本。");
+                return;
+            }
+
+            // CloseButton ("稍后决定") / ESC / external Hide(): non-destructive, keep all checkpoints intact.
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            // Another modal dialog or window close interrupted the prompt; leave checkpoints intact.
+        }
+        catch (InvalidOperationException)
+        {
+            // Window or XamlRoot closed while preparing dialog; leave checkpoints intact.
+        }
+        finally
+        {
+            ViewModel.StartupRecoveryPromptActive = false;
+        }
+    }
+
+    private static bool ShouldSkipStartupRecovery(bool runDemoStrokes, string[] launchArgs)
+    {
+        if (runDemoStrokes) return true;
+
+        foreach (string raw in launchArgs)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string arg = raw.Trim();
+            if (string.Equals(arg, WhatsNewSuppressionPolicy.FlagDemoStrokes, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, WhatsNewSuppressionPolicy.FlagSelfTest, StringComparison.OrdinalIgnoreCase) ||
+                arg.StartsWith(WhatsNewSuppressionPolicy.FlagCaptureScenePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (IsTruthyEnv(Environment.GetEnvironmentVariable(WhatsNewSuppressionPolicy.EnvSelfTest)) ||
+            IsTruthyEnv(Environment.GetEnvironmentVariable(WhatsNewSuppressionPolicy.EnvCi)) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(WhatsNewSuppressionPolicy.EnvDotnetTest)))
+        {
+            return true;
+        }
+
+        string? localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            string normalized = localAppData.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string leaf = Path.GetFileName(normalized);
+            if (leaf.StartsWith("InkStone-pen-modes-", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsTruthyEnv(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string trimmed = value.Trim();
+        return string.Equals(trimmed, "1", StringComparison.Ordinal) ||
+               string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "yes", StringComparison.OrdinalIgnoreCase);
     }
 
     private void ToggleFullscreen()
@@ -847,14 +1061,45 @@ public sealed partial class MainWindow : Window
         var noticesLink = new HyperlinkButton { Content = "查看第三方许可与署名", Padding = new Thickness(0) };
         noticesLink.Click += async (_, _) =>
         {
-            string path = Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.txt");
-            await Launcher.LaunchFileAsync(await Windows.Storage.StorageFile.GetFileFromPathAsync(path));
+            try
+            {
+                string path = Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.txt");
+                if (!File.Exists(path))
+                {
+                    ViewModel.RaiseNotification("未找到第三方许可文件 THIRD-PARTY-NOTICES.txt。");
+                    return;
+                }
+                await Launcher.LaunchFileAsync(await Windows.Storage.StorageFile.GetFileFromPathAsync(path));
+            }
+            catch (Exception ex)
+            {
+                ViewModel.RaiseNotification($"无法打开许可文件：{ex.Message}");
+            }
         };
+
+        var logsLink = new HyperlinkButton { Content = "打开日志文件夹", Padding = new Thickness(0) };
+        logsLink.Click += async (_, _) =>
+        {
+            try
+            {
+                string logsDir = CrashDiagnostics.LogsDirectoryPath;
+                Directory.CreateDirectory(logsDir);
+                await Launcher.LaunchFolderPathAsync(logsDir);
+            }
+            catch (Exception ex)
+            {
+                ViewModel.RaiseNotification($"无法打开日志文件夹：{ex.Message}");
+            }
+        };
+
+        var linksRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        linksRow.Children.Add(noticesLink);
+        linksRow.Children.Add(logsLink);
 
         var details = new StackPanel { Spacing = 8 };
         details.Children.Add(new TextBlock { Text = $"版本 {version}  ·  MIT License" });
         details.Children.Add(new TextBlock { Text = copyright });
-        details.Children.Add(noticesLink);
+        details.Children.Add(linksRow);
         details.Children.Add(new Expander
         {
             Header = "GPU 渲染信息",

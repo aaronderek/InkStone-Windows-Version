@@ -376,9 +376,9 @@
                 </StackPanel>
                 </ScrollViewer>
 
-                <!-- Bottom Primary CTA & Replay Hint -->
-                <StackPanel Grid.Row="2" Spacing="10">
-                    <Border Height="1" Background="{ThemeResource WhatsNewRailDividerBrush}" Margin="0,0,0,4" />
+                <!-- Bottom Primary CTA, Replay Hint & Opt-Out -->
+                <StackPanel Grid.Row="2" Spacing="8">
+                    <Border Height="1" Background="{ThemeResource WhatsNewRailDividerBrush}" Margin="0,0,0,2" />
                     <Button
                         x:Name="PrimaryCtaButton"
                         Content="开始创作"
@@ -400,6 +400,28 @@
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                         TextAlignment="Center"
                         TextWrapping="Wrap" />
+                    <CheckBox
+                        x:Name="AutoPresentDisabledCheckBox"
+                        Content="不再自动显示新特性"
+                        HorizontalAlignment="Center"
+                        MinWidth="0"
+                        MinHeight="24"
+                        Padding="6,0,0,0"
+                        FontFamily="Microsoft YaHei UI"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Click="AutoPresentDisabledCheckBox_Click"
+                        AutomationProperties.AutomationId="ChkWhatsNewDontShowAgain"
+                        AutomationProperties.Name="不再自动显示新特性" />
+                    <TextBlock
+                        x:Name="AutoPresentErrorText"
+                        Visibility="Collapsed"
+                        FontFamily="Microsoft YaHei UI"
+                        FontSize="11"
+                        Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                        TextAlignment="Center"
+                        TextWrapping="Wrap"
+                        AutomationProperties.LiveSetting="Assertive" />
                 </StackPanel>
             </Grid>
         </Border>

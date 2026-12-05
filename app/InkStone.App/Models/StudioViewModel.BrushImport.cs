@@ -13,7 +13,7 @@ public sealed partial class StudioViewModel
         if (report.Imported > 0)
         {
             LoadCustomBrushPresets();
-            ExpandedBrushGroups.Add(InkBrushPresetGroup.Custom);
+            EnsureBrushGroupExpanded(InkBrushPresetGroup.Custom);
             StateSynced?.Invoke();
         }
         return report;

@@ -927,6 +927,38 @@ impl GpuBackend for SoftwareGpu {
         }
     }
 
+    fn dispatch_pass_through_mix(
+        &self,
+        _batch: &mut Self::Batch,
+        out: &Self::Texture,
+        backdrop: &Self::Texture,
+        group: &Self::Texture,
+        mask: Option<&Self::Texture>,
+        opacity: f32,
+    ) {
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let mut w = opacity;
+                if let Some(m) = mask {
+                    w *= m.read_r(x, y);
+                }
+                let w = clamp_f32(w, 0.0, 1.0);
+                let b = backdrop.read_rgba(x, y);
+                let g = group.read_rgba(x, y);
+                out.write_rgba(
+                    x,
+                    y,
+                    [
+                        b[0] + (g[0] - b[0]) * w,
+                        b[1] + (g[1] - b[1]) * w,
+                        b[2] + (g[2] - b[2]) * w,
+                        b[3] + (g[3] - b[3]) * w,
+                    ],
+                );
+            }
+        }
+    }
+
     fn dispatch_invert_layer_mask(
         &self,
         _batch: &mut Self::Batch,

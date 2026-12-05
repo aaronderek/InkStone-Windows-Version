@@ -231,6 +231,13 @@ pub(crate) enum GpuCommand {
         color: Arc<GpuTexture>,
         mask: Arc<GpuTexture>,
     },
+    PassThroughMix {
+        out: Arc<GpuTexture>,
+        backdrop: Arc<GpuTexture>,
+        group: Arc<GpuTexture>,
+        mask: Option<Arc<GpuTexture>>,
+        opacity: f32,
+    },
     InvertLayerMask {
         out: Arc<GpuTexture>,
         mask: Arc<GpuTexture>,
@@ -399,6 +406,20 @@ impl GpuCommand {
                 out.push(o.clone());
                 out.push(color.clone());
                 out.push(mask.clone());
+            }
+            Self::PassThroughMix {
+                out: o,
+                backdrop,
+                group,
+                mask,
+                ..
+            } => {
+                out.push(o.clone());
+                out.push(backdrop.clone());
+                out.push(group.clone());
+                if let Some(m) = mask {
+                    out.push(m.clone());
+                }
             }
             Self::InvertLayerMask { out: o, mask } => {
                 out.push(o.clone());
@@ -720,6 +741,23 @@ impl GpuBatch {
             out: out.clone(),
             color: color.clone(),
             mask: mask.clone(),
+        });
+    }
+
+    pub fn pass_through_mix(
+        &mut self,
+        out: &Arc<GpuTexture>,
+        backdrop: &Arc<GpuTexture>,
+        group: &Arc<GpuTexture>,
+        mask: Option<&Arc<GpuTexture>>,
+        opacity: f32,
+    ) {
+        self.commands.push(GpuCommand::PassThroughMix {
+            out: out.clone(),
+            backdrop: backdrop.clone(),
+            group: group.clone(),
+            mask: mask.cloned(),
+            opacity,
         });
     }
 
@@ -2954,6 +2992,35 @@ impl GpuContext {
                     let pso = inner.pipelines.apply_layer_mask.clone();
                     unsafe {
                         inner.command_list.SetPipelineState(&pso);
+                        inner
+                            .command_list
+                            .Dispatch(out.width.div_ceil(16), out.height.div_ceil(8), 1);
+                    }
+                }
+                GpuCommand::PassThroughMix {
+                    out,
+                    backdrop,
+                    group,
+                    mask,
+                    opacity,
+                } => {
+                    let has_mask = mask.is_some();
+                    let mask_tex = mask.as_ref().unwrap_or(&self.full_mask);
+                    out.transition(&inner.command_list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                    backdrop.transition(&inner.command_list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    group.transition(&inner.command_list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    mask_tex.transition(&inner.command_list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
+                    let params = [*opacity, if has_mask { 1.0 } else { 0.0 }, 0.0, 0.0];
+                    let cb = inner.alloc_cbv(&params, &self.lifecycle)?;
+                    inner.bind_srv_uav(
+                        &[backdrop.srv_cpu(), group.srv_cpu(), mask_tex.srv_cpu()],
+                        &[out.uav_cpu()],
+                        &self.lifecycle,
+                    )?;
+                    let pso = inner.pipelines.pass_through_mix.clone();
+                    unsafe {
+                        inner.command_list.SetPipelineState(&pso);
+                        inner.command_list.SetComputeRootConstantBufferView(0, cb);
                         inner
                             .command_list
                             .Dispatch(out.width.div_ceil(16), out.height.div_ceil(8), 1);

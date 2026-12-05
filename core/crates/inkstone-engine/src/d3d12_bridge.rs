@@ -519,6 +519,18 @@ impl GpuBackend for D3D12GpuBackend {
         batch.apply_layer_mask(out, color, mask);
     }
 
+    fn dispatch_pass_through_mix(
+        &self,
+        batch: &mut Self::Batch,
+        out: &Self::Texture,
+        backdrop: &Self::Texture,
+        group: &Self::Texture,
+        mask: Option<&Self::Texture>,
+        opacity: f32,
+    ) {
+        batch.pass_through_mix(out, backdrop, group, mask, opacity);
+    }
+
     fn dispatch_invert_layer_mask(
         &self,
         batch: &mut Self::Batch,

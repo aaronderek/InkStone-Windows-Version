@@ -579,6 +579,8 @@ pub struct LayerInfo {
     pub clipped: bool,
     pub opacity: f32,
     pub blend: Blend,
+    #[serde(default)]
+    pub pass_through: bool,
     pub children: Vec<Uuid>,
 }
 
@@ -593,6 +595,7 @@ impl LayerInfo {
             clipped: false,
             opacity: 1.0,
             blend: Blend::Normal,
+            pass_through: false,
             children: Vec::new(),
         }
     }

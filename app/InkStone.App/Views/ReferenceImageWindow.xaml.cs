@@ -11,6 +11,7 @@ namespace InkStone.App.Views;
 public sealed partial class ReferenceImageWindow : Window
 {
     private bool _closed;
+    private bool _isPinned;
     private int _imageRevision;
     private bool _canClearSaved = true;
 
@@ -29,9 +30,15 @@ public sealed partial class ReferenceImageWindow : Window
             area.X, area.X + area.Width - width);
         int y = Math.Clamp(owner.AppWindow.Position.Y + (int)Math.Round(64 * dpi),
             area.Y, area.Y + area.Height - height);
-        AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
+        var appWindow = AppWindow;
+        appWindow.MoveAndResize(new RectInt32(x, y, width, height));
+        TopmostWindowRegistry.Register(appWindow, () => !_closed && _isPinned);
         Root.Loaded += RestoreOnLoaded;
-        Closed += (_, _) => _closed = true;
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            TopmostWindowRegistry.Unregister(appWindow);
+        };
     }
 
     internal void UpdateTheme(ElementTheme theme) => Root.RequestedTheme = theme;
@@ -118,9 +125,9 @@ public sealed partial class ReferenceImageWindow : Window
 
     private void Pin_Click(object sender, RoutedEventArgs e)
     {
-        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
         bool pinned = PinButton.IsChecked == true;
-        presenter.IsAlwaysOnTop = pinned;
+        _isPinned = pinned;
+        TopmostWindowRegistry.ApplyPinPreference(AppWindow);
         PinFill.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
         ToolTipService.SetToolTip(PinButton, pinned ? "取消置顶" : "置顶参考图");
     }

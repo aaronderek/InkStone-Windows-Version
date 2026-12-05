@@ -213,7 +213,7 @@ public sealed class WorkspaceStateModel
     public double SidebarWidth { get; set; } = 304;
 
     [JsonPropertyName("inspectorSplitRatio")]
-    public double InspectorSplitRatio { get; set; } = 0.52;
+    public double InspectorSplitRatio { get; set; } = WorkspaceMigration.DefaultInspectorSplitRatio;
 
     [JsonPropertyName("showsLibrary")]
     public bool ShowsLibrary { get; set; }
@@ -228,8 +228,14 @@ public sealed class WorkspaceStateModel
     public int ColorMode { get; set; }
 
     [JsonPropertyName("expandedBrushGroups")]
-    public List<int> ExpandedBrushGroups { get; set; } = [0, 1, 2, 3];
+    public List<int>? ExpandedBrushGroups { get; set; }
 }
+
+public sealed record NormalizedWorkspaceUiState(
+    HashSet<InkBrushPresetGroup> ExpandedBrushGroups,
+    IReadOnlyList<string> RecentHex,
+    IReadOnlyList<string> CustomPaletteHex,
+    double InspectorSplitRatio);
 
 public sealed record NormalizedWorkspaceResult(
     string SelectedBrushPresetId,
@@ -245,6 +251,83 @@ public sealed record NormalizedWorkspaceResult(
 /// </summary>
 public static class WorkspaceMigration
 {
+    public const double DefaultInspectorSplitRatio = 0.5;
+    public const double MinInspectorSplitRatio = 0.25;
+    public const double MaxInspectorSplitRatio = 0.75;
+
+    public static readonly InkBrushPresetGroup[] DefaultExpandedBrushGroups =
+    [
+        InkBrushPresetGroup.Painting,
+        InkBrushPresetGroup.Sketching,
+        InkBrushPresetGroup.Texture,
+        InkBrushPresetGroup.Custom,
+    ];
+
+    /// <summary>
+    /// Normalizes persisted UI workspace fields (null-safe collections, all-collapsed brush-group
+    /// preservation vs missing/corrupt fallback, and bounded inspector split ratio).
+    /// </summary>
+    public static NormalizedWorkspaceUiState NormalizeWorkspaceState(WorkspaceStateModel state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+
+        return new NormalizedWorkspaceUiState(
+            ExpandedBrushGroups: NormalizeExpandedBrushGroups(state.ExpandedBrushGroups),
+            RecentHex: NormalizeStringList(state.RecentHex),
+            CustomPaletteHex: NormalizeStringList(state.CustomPaletteHex),
+            InspectorSplitRatio: NormalizeInspectorSplitRatio(state.InspectorSplitRatio));
+    }
+
+    /// <summary>
+    /// Restores brush-library group expansion state:
+    /// - <see langword="null"/> (omitted or JSON null) keeps all four default groups expanded.
+    /// - Explicit empty list <c>[]</c> preserves the user's all-collapsed choice.
+    /// - Non-empty list keeps valid distinct enum values; if every entry is unknown/corrupt,
+    ///   falls back to all four default groups.
+    /// </summary>
+    public static HashSet<InkBrushPresetGroup> NormalizeExpandedBrushGroups(IReadOnlyCollection<int>? rawGroups)
+    {
+        if (rawGroups is null)
+            return [.. DefaultExpandedBrushGroups];
+
+        if (rawGroups.Count == 0)
+            return [];
+
+        var valid = new HashSet<InkBrushPresetGroup>();
+        foreach (int raw in rawGroups)
+        {
+            var group = (InkBrushPresetGroup)raw;
+            if (Enum.IsDefined(group))
+                valid.Add(group);
+        }
+
+        return valid.Count > 0 ? valid : [.. DefaultExpandedBrushGroups];
+    }
+
+    /// <summary>
+    /// Clamps <c>InspectorSplitRatio</c> to [0.25, 0.75], falling back to 0.5 when non-positive or non-finite.
+    /// </summary>
+    public static double NormalizeInspectorSplitRatio(double ratio)
+    {
+        if (!double.IsFinite(ratio) || ratio <= 0.0)
+            return DefaultInspectorSplitRatio;
+        return Math.Clamp(ratio, MinInspectorSplitRatio, MaxInspectorSplitRatio);
+    }
+
+    private static IReadOnlyList<string> NormalizeStringList(List<string>? raw)
+    {
+        if (raw is null || raw.Count == 0)
+            return [];
+
+        var clean = new List<string>(raw.Count);
+        foreach (string? item in raw)
+        {
+            if (!string.IsNullOrWhiteSpace(item))
+                clean.Add(item);
+        }
+        return clean;
+    }
+
     public static NormalizedWorkspaceResult NormalizeAndMigrate(
         WorkspaceStateModel state,
         Func<string, BrushRecipeModel?> presetBaselineLookup)

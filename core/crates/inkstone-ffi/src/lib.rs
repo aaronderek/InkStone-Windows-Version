@@ -1465,6 +1465,30 @@ pub unsafe extern "C" fn inkstone_selection_invert(engine: *mut InkEngine) -> In
     })
 }
 
+/// Expands or contracts the active selection and applies feathering in pixels.
+///
+/// # Safety
+/// `engine` must be a live engine handle or null.
+#[no_mangle]
+pub unsafe extern "C" fn inkstone_selection_refine(
+    engine: *mut InkEngine,
+    expand: i32,
+    feather: f32,
+) -> InkStatus {
+    ffi_guard(|| {
+        if engine.is_null() {
+            return Err(InkError::NullPointer("engine".into()));
+        }
+        if !(-64..=64).contains(&expand) {
+            return Err(InkError::InvalidArg("选区扩展范围须在 -64 至 64 px 之间".into()));
+        }
+        if !(0.0..=64.0).contains(&feather) {
+            return Err(InkError::InvalidArg("选区羽化半径无效".into()));
+        }
+        (*engine).inner.lock().refine_selection(expand, feather)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn inkstone_selection_from_layer_alpha(
     engine: *mut InkEngine,

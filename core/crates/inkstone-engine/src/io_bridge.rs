@@ -6,9 +6,10 @@ use std::path::Path;
 use uuid::Uuid;
 
 use inkstone_io::{
-    export_banded, import_image, read_inkstone, write_inkstone, BlendMode as IoBlendMode,
-    CanvasColorSpace as IoColorSpace, ExportImageFormat, IoError, LayerData, LayerInfo as IoLayerInfo,
-    LayerKind as IoLayerKind, LayerMaskData, PaintingDocument, TileKey as IoTileKey, TilePayload,
+    export_banded, import_image_with_report, read_inkstone, write_inkstone,
+    BlendMode as IoBlendMode, CanvasColorSpace as IoColorSpace, ExportImageFormat, IoError,
+    LayerData, LayerInfo as IoLayerInfo, LayerKind as IoLayerKind, LayerMaskData, PaintingDocument,
+    TileKey as IoTileKey, TilePayload,
 };
 
 use crate::document::{Layer, LayerMask, Painting};
@@ -129,6 +130,7 @@ pub fn painting_to_io_document<G: GpuBackend>(
             clipped: layer.info.clipped,
             opacity: layer.info.opacity,
             blend: to_io_blend(layer.info.blend),
+            pass_through: layer.info.pass_through,
             children: layer.info.children.clone(),
         };
         let mut tiles = HashMap::new();
@@ -251,6 +253,7 @@ impl<G: GpuBackend> Engine<G> {
                 clipped: io_layer.info.clipped,
                 opacity: io_layer.info.opacity,
                 blend: from_io_blend(io_layer.info.blend),
+                pass_through: io_layer.info.pass_through,
                 children: io_layer.info.children.clone(),
             };
             let mut layer = Layer::new(info);
@@ -305,13 +308,17 @@ impl<G: GpuBackend> Engine<G> {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("inkstone"));
-        let io_doc = if is_native {
-            read_inkstone(path)?
+        let (io_doc, warning_summary) = if is_native {
+            (read_inkstone(path)?, None)
         } else {
-            import_image(path)?
+            let outcome = import_image_with_report(path)?;
+            (outcome.document, outcome.report.user_summary_zh())
         };
         let painting = Self::painting_from_io_document(self.gpu.as_ref(), &io_doc)?;
         self.replace(painting, is_native);
+        if let Some(summary) = warning_summary {
+            self.push_message(summary);
+        }
         Ok(())
     }
 
@@ -346,8 +353,9 @@ impl<G: GpuBackend> Engine<G> {
         let dpi = self.doc.dpi;
         let cs = to_io_color_space(self.doc.color_space);
 
-        // Stream tile-aligned 256-row bands straight from GPU into `export_banded`,
-        // avoiding any full-canvas `width * height * 4` RAM allocation.
+        // Stream tile-aligned 256-row bands straight from GPU into `export_banded`.
+        // PNG, TIFF, BMP, and JPEG consume bands. For WebP we reserve a full RGBA input frame,
+        // and image-webp allocates its own working buffers.
         let background = self.read_merged_background()?;
         let mut work_tiles = Vec::new();
         let tile_side = TILE_SIDE as u32;
