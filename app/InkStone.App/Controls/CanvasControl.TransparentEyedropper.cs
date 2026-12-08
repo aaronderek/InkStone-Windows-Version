@@ -148,7 +148,12 @@ public sealed partial class CanvasControl
             e.Capture();
             _willowDocPoints.Clear();
             _willowDocPoints.Add(doc);
-            UpdateWillowOverlay();
+            _lastWillowOverlayView = pt.Position;
+            _willowLiveTipDoc = null;
+            _willowOverlaySyncedCount = 0;
+            _willowOverlayDirty = false;
+            _willowOverlayCamera = CaptureWillowCamera();
+            _overlay.ClearWillowPolygon();
         }
         e.MarkHandled();
     }

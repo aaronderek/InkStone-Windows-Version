@@ -307,6 +307,25 @@ impl GpuBackend for D3D12GpuBackend {
         self.upload_subrect(tex, x, y, w, h, data, row_bytes, TextureFormat::R8Unorm)
     }
 
+    fn upload_r8_in_batch(
+        &self,
+        batch: &mut Self::Batch,
+        tex: &Self::Texture,
+        w: u32,
+        h: u32,
+        data: &[u8],
+        row_bytes: usize,
+    ) -> InkResult<()> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        if w == tex.width && h == tex.height {
+            batch.upload_texture(tex, data.to_vec(), row_bytes);
+            return Ok(());
+        }
+        self.upload_subrect(tex, 0, 0, w, h, data, row_bytes, TextureFormat::R8Unorm)
+    }
+
     fn upload_rgba32f(
         &self,
         tex: &Self::Texture,

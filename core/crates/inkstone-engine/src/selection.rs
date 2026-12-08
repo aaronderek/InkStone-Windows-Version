@@ -297,6 +297,104 @@ impl<T: Clone> PixelMask<T> {
         result
     }
 
+    /// Returns `Some(v)` if every pixel inside `rect` has constant coverage `v`.
+    #[inline]
+    pub fn tile_uniform(&self, rect: RectF) -> Option<u8> {
+        if self.pixels.is_empty() || self.storage.intersection(rect).is_empty() {
+            Some(self.default_coverage)
+        } else {
+            None
+        }
+    }
+
+    /// Multiplies `buf` (dimensions `rect.width × rect.height`) in-place by this mask's
+    /// coverage in `rect`, returning `true` if any pixel remains non-zero.
+    pub fn apply_to_tile(&self, rect: RectF, buf: &mut [u8]) -> bool {
+        let w = rect.width.max(0.0) as usize;
+        let h = rect.height.max(0.0) as usize;
+        debug_assert_eq!(buf.len(), w * h);
+        if let Some(uniform) = self.tile_uniform(rect) {
+            return match uniform {
+                0 => {
+                    buf.fill(0);
+                    false
+                }
+                255 => buf.iter().any(|&v| v != 0),
+                u => {
+                    let u32_u = u as u32;
+                    let mut any = false;
+                    for px in buf.iter_mut() {
+                        let v = ((*px as u32 * u32_u + 127) / 255) as u8;
+                        *px = v;
+                        if v != 0 {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+            };
+        }
+        let source = self.storage.intersection(rect);
+        let rx0 = rect.x as i32;
+        let ry0 = rect.y as i32;
+        let sx0 = self.storage.x as i32;
+        let sy0 = self.storage.y as i32;
+        let sw = self.storage.width as usize;
+        let y_src0 = (source.min_y() as i32 - ry0).max(0) as usize;
+        let y_src1 = (source.max_y() as i32 - ry0).clamp(0, h as i32) as usize;
+        let x_src0 = (source.min_x() as i32 - rx0).max(0) as usize;
+        let x_src1 = (source.max_x() as i32 - rx0).clamp(0, w as i32) as usize;
+        let def = self.default_coverage;
+        let mut any = false;
+
+        let apply_default_slice = |slice: &mut [u8], any: &mut bool| match def {
+            0 => slice.fill(0),
+            255 => {
+                if !*any && slice.iter().any(|&v| v != 0) {
+                    *any = true;
+                }
+            }
+            u => {
+                let u32_u = u as u32;
+                for px in slice.iter_mut() {
+                    let v = ((*px as u32 * u32_u + 127) / 255) as u8;
+                    *px = v;
+                    if v != 0 {
+                        *any = true;
+                    }
+                }
+            }
+        };
+
+        if y_src0 > 0 {
+            apply_default_slice(&mut buf[..y_src0 * w], &mut any);
+        }
+        for ly in y_src0..y_src1 {
+            let row = &mut buf[ly * w..(ly + 1) * w];
+            if x_src0 > 0 {
+                apply_default_slice(&mut row[..x_src0], &mut any);
+            }
+            let src_y = (ry0 + ly as i32 - sy0) as usize;
+            let src_x = (rx0 + x_src0 as i32 - sx0) as usize;
+            let src_slice =
+                &self.pixels[src_y * sw + src_x..src_y * sw + src_x + (x_src1 - x_src0)];
+            for (dst, &s) in row[x_src0..x_src1].iter_mut().zip(src_slice.iter()) {
+                let v = ((*dst as u32 * s as u32 + 127) / 255) as u8;
+                *dst = v;
+                if v != 0 {
+                    any = true;
+                }
+            }
+            if x_src1 < w {
+                apply_default_slice(&mut row[x_src1..], &mut any);
+            }
+        }
+        if y_src1 < h {
+            apply_default_slice(&mut buf[y_src1 * w..], &mut any);
+        }
+        any
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         self.bytes_in(RectF::new(0.0, 0.0, self.width as f32, self.height as f32))
     }

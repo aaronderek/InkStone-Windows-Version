@@ -87,7 +87,15 @@ public sealed partial class CanvasControl : UserControl
     private double? _rotateStartPointerAngle;
     private RgbColor? _pickPreviousColor;
 
+    private readonly record struct WillowCameraSnapshot(
+        double Zoom, Point Offset, double Rotation, bool FlippedH, bool FlippedV, double Width, double Height);
+
     private readonly List<Point> _willowDocPoints = [];
+    private Point _lastWillowOverlayView;
+    private Point? _willowLiveTipDoc;
+    private int _willowOverlaySyncedCount;
+    private bool _willowOverlayDirty;
+    private WillowCameraSnapshot _willowOverlayCamera;
     private readonly List<Point> _lassoDocPoints = [];
     private Point _gradientStartDoc;
     private Point _gradientEndDoc;
@@ -394,7 +402,7 @@ public sealed partial class CanvasControl : UserControl
     {
         if (_isRenderingHooked || !IsLoaded || !_isPanelAttached ||
             _viewModel is not { IsGalleryVisible: false } viewModel ||
-            (!_viewportUpdatePending && !viewModel.Session.IsPresentDirty())) return;
+            (!_viewportUpdatePending && !_willowOverlayDirty && !viewModel.Session.IsPresentDirty())) return;
         CancelRenderRetry(resetBackoff: false);
         CompositionTarget.Rendering += OnCompositionTargetRendering;
         _isRenderingHooked = true;
@@ -417,6 +425,12 @@ public sealed partial class CanvasControl : UserControl
                 SubmitViewport(viewModel);
             }
 
+            if (_willowOverlayDirty)
+            {
+                _willowOverlayDirty = false;
+                UpdateWillowOverlay();
+            }
+
             var session = viewModel.Session;
             if (session.IsPresentDirty())
             {
@@ -434,7 +448,7 @@ public sealed partial class CanvasControl : UserControl
                     return;
                 }
             }
-            if (_viewportUpdatePending) return;
+            if (_viewportUpdatePending || _willowOverlayDirty) return;
         }
         StopFrameCallbacks();
     }
@@ -997,7 +1011,6 @@ public sealed partial class CanvasControl : UserControl
 
             case GestureState.Willow:
                 PushIntermediateWillowPoints(e);
-                UpdateWillowOverlay();
                 break;
 
             case GestureState.Lasso:
@@ -1070,10 +1083,9 @@ public sealed partial class CanvasControl : UserControl
                 break;
 
             case GestureState.Willow:
-                PushIntermediateWillowPoints(e);
+                PushIntermediateWillowPoints(e, updateOverlay: false);
                 _viewModel.Session.FinishWillow();
-                _willowDocPoints.Clear();
-                _overlay.UpdateWillowPolygon(null);
+                ClearWillowOverlayState();
                 _viewModel.SyncFromEngine();
                 break;
 
@@ -1272,7 +1284,7 @@ public sealed partial class CanvasControl : UserControl
         RequestFrame();
     }
 
-    private void PushIntermediateWillowPoints(CanvasPointerEvent e)
+    private void PushIntermediateWillowPoints(CanvasPointerEvent e, bool updateOverlay = true)
     {
         if (_viewModel == null) return;
         var raw = e.GetHistory();
@@ -1282,11 +1294,21 @@ public sealed partial class CanvasControl : UserControl
         foreach (var point in e.ContactHistory(raw))
         {
             Point doc = ViewToDoc(point.Position);
-            _willowDocPoints.Add(doc);
             points[written++] = new InkPoint((float)doc.X, (float)doc.Y);
+            if (updateOverlay)
+            {
+                if (_willowDocPoints.Count == 0 ||
+                    double.Hypot(point.Position.X - _lastWillowOverlayView.X, point.Position.Y - _lastWillowOverlayView.Y) >= 2.0)
+                {
+                    _willowDocPoints.Add(doc);
+                    _lastWillowOverlayView = point.Position;
+                }
+                _willowLiveTipDoc = doc;
+            }
         }
         if (written == 0) return;
         _viewModel.Session.AppendWillow(points[..written]);
+        if (updateOverlay) _willowOverlayDirty = true;
         RequestFrame();
     }
 
@@ -1390,11 +1412,10 @@ public sealed partial class CanvasControl : UserControl
         _hasLastPenSample = false;
         ResetShortcutGestureKeys();
         if (_viewModel != null) _viewModel.LiveTipDirectionRadians = null;
-        _willowDocPoints.Clear();
+        ClearWillowOverlayState();
         _lassoDocPoints.Clear();
         ResetPickState();
         _overlay.HideResizePreview();
-        _overlay.UpdateWillowPolygon(null);
         _overlay.UpdateLassoPolygon(null);
         _overlay.UpdateGradientGuide(null, null, InkGradientOp.Linear, default, default);
         HideTransientHud();
@@ -1591,8 +1612,8 @@ public sealed partial class CanvasControl : UserControl
             return;
 
         // Capture routes moves over sibling controls to SurfacePanel. Use the real hit target for the pen tip.
-        if (point.PointerDeviceType == PointerDeviceType.Pen && _activePointerId == point.PointerId &&
-            !IsSurfaceAtViewPoint(p))
+        if (_isPenCursorSuppressed && point.PointerDeviceType == PointerDeviceType.Pen &&
+            _activePointerId == point.PointerId && !IsSurfaceAtViewPoint(p))
         {
             ClearPointerHover();
             return;
@@ -1749,11 +1770,50 @@ public sealed partial class CanvasControl : UserControl
         SetPenCursorSuppressed(isPen);
     }
 
+    private WillowCameraSnapshot CaptureWillowCamera() =>
+        new(_zoom, _offset, _rotation, _flippedH, _flippedV, SurfacePanel.ActualWidth, SurfacePanel.ActualHeight);
+
+    private void ClearWillowOverlayState()
+    {
+        _willowOverlayDirty = false;
+        _willowDocPoints.Clear();
+        _willowLiveTipDoc = null;
+        _willowOverlaySyncedCount = 0;
+        _overlay.ClearWillowPolygon();
+    }
+
     private void UpdateWillowOverlay()
     {
-        List<Point> viewPts = new(_willowDocPoints.Count);
-        foreach (var d in _willowDocPoints) viewPts.Add(DocToView(d));
-        _overlay.UpdateWillowPolygon(viewPts);
+        if (_willowDocPoints.Count == 0)
+        {
+            _overlay.ClearWillowPolygon();
+            _willowOverlaySyncedCount = 0;
+            return;
+        }
+        var camera = CaptureWillowCamera();
+        Point? liveTipView = _willowLiveTipDoc is { } tipDoc ? DocToView(tipDoc) : null;
+        if (camera != _willowOverlayCamera || _willowOverlaySyncedCount > _willowDocPoints.Count)
+        {
+            _willowOverlayCamera = camera;
+            List<Point> viewPts = new(_willowDocPoints.Count);
+            foreach (var d in _willowDocPoints) viewPts.Add(DocToView(d));
+            _overlay.SetWillowPolygon(viewPts, liveTipView);
+            _willowOverlaySyncedCount = _willowDocPoints.Count;
+            return;
+        }
+        int delta = _willowDocPoints.Count - _willowOverlaySyncedCount;
+        if (delta == 0)
+        {
+            _overlay.AppendWillowPoints([], liveTipView);
+            return;
+        }
+        Span<Point> newPts = delta <= 64 ? stackalloc Point[delta] : new Point[delta];
+        for (int i = 0; i < delta; i++)
+        {
+            newPts[i] = DocToView(_willowDocPoints[_willowOverlaySyncedCount + i]);
+        }
+        _willowOverlaySyncedCount = _willowDocPoints.Count;
+        _overlay.AppendWillowPoints(newPts, liveTipView);
     }
 
     private void UpdateLassoOverlay()

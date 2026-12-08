@@ -237,6 +237,7 @@ impl GpuTexture {
                     | TextureFormat::Rgba16Float
                     | TextureFormat::R16Float
                     | TextureFormat::R32Float
+                    | TextureFormat::R8Unorm
             );
 
         if pool_eligible {

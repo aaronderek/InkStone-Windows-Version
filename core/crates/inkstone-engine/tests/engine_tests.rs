@@ -1658,3 +1658,102 @@ fn issue_28_pass_through_group_compositing_software_and_d3d12_parity() {
     run_check(sw, "SoftwareGpu");
     run_check(new_gpu_engine(16, 16, false), "D3D12");
 }
+
+#[test]
+fn d3d12_willow_large_canvas_stylus_perf_and_parity() {
+    use inkstone_engine::GpuBackend;
+    use std::time::Instant;
+
+    let mut eng = new_gpu_engine(4096, 4096, true);
+    // Populate several paint layers so compositing exercises realistic multi-layer tile lookups.
+    for i in 0..4 {
+        let lid = eng.add_layer(LayerKind::Paint).unwrap();
+        eng.set_active(lid, false).unwrap();
+        let c = InkColor::new(0.15 * (i as f32 + 1.0), 0.35, 0.65);
+        eng.fill_pixels(c).unwrap();
+        eng.set_layer_opacity(lid, 0.45, true).unwrap();
+    }
+    let draw_layer = eng.add_layer(LayerKind::Paint).unwrap();
+    eng.set_active(draw_layer, false).unwrap();
+
+    // Fit full 4096x4096 canvas inside a 1024x1024 viewport (all 256 tiles visible!).
+    eng.viewport.zoom = 0.25;
+    eng.viewport.offset_x = 0.0;
+    eng.viewport.offset_y = 0.0;
+    eng.viewport.dpi_scale_x = 1.0;
+    eng.viewport.dpi_scale_y = 1.0;
+
+    // Warm initial cache so we measure Willow live update cost cleanly.
+    let _ = eng.render_to_rgba(1024, 1024).unwrap();
+
+    // Simulate a 240 Hz stylus drawing a 6,000-sample complex wavy shape across 4096x4096.
+    const TOTAL_SAMPLES: usize = 6000;
+    const SAMPLES_PER_FRAME: usize = 100;
+    let cx = 2048.0f32;
+    let cy = 2048.0f32;
+    let point_at = |i: usize| -> PointF {
+        let t = (i as f32) / (TOTAL_SAMPLES as f32);
+        let angle = t * std::f32::consts::TAU * 0.92;
+        let radius = 1450.0 + 260.0 * (angle * 9.0).sin() + 90.0 * (angle * 23.0).cos();
+        PointF::new(cx + radius * angle.cos(), cy + radius * angle.sin())
+    };
+
+    assert!(eng
+        .begin_willow(
+            point_at(0),
+            0.25,
+            InkColor::new(0.85, 0.2, 0.35),
+            0.85,
+            WillowMode::Fill,
+            false
+        )
+        .unwrap());
+
+    let mut frame_ms = Vec::new();
+    let mut batch_pts = Vec::with_capacity(SAMPLES_PER_FRAME);
+    for frame in 0..(TOTAL_SAMPLES / SAMPLES_PER_FRAME) {
+        batch_pts.clear();
+        let start_i = frame * SAMPLES_PER_FRAME + 1;
+        let end_i = ((frame + 1) * SAMPLES_PER_FRAME).min(TOTAL_SAMPLES);
+        for i in start_i..=end_i {
+            batch_pts.push(point_at(i));
+        }
+        let t0 = Instant::now();
+        eng.append_willow(&batch_pts);
+        let _preview = eng.render_to_rgba(1024, 1024).unwrap();
+        frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let final_preview = eng.render_to_rgba(1024, 1024).unwrap();
+    let t_finish = Instant::now();
+    eng.finish_willow().unwrap();
+    let finish_ms = t_finish.elapsed().as_secs_f64() * 1000.0;
+    let committed = eng.render_to_rgba(1024, 1024).unwrap();
+
+    // Preview and committed frame must match.
+    let max_diff = final_preview
+        .iter()
+        .zip(committed.iter())
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(max_diff <= 2, "4K willow preview/commit max_diff={max_diff}");
+
+    // Center pixel must be painted with the willow color on the draw layer.
+    let center_tile = eng.doc.layers[&draw_layer]
+        .tiles
+        .get(&TileKey::new(8, 8))
+        .expect("center tile (8,8) should be filled");
+    let center_px = eng.gpu.readback_pixel_rgba8(center_tile, 0, 0).unwrap();
+    assert!(
+        center_px[3] > 200 && center_px[0] > 160,
+        "center pixel should be filled with reddish willow ink, got {center_px:?}"
+    );
+
+    let early_avg: f64 = frame_ms[..10].iter().sum::<f64>() / 10.0;
+    let late_avg: f64 = frame_ms[frame_ms.len() - 10..].iter().sum::<f64>() / 10.0;
+    let max_frame = frame_ms.iter().copied().fold(0.0f64, f64::max);
+    eprintln!(
+        "[4K 6000-pt 6-layer Willow D3D12] early_avg={early_avg:.2}ms late_avg={late_avg:.2}ms max={max_frame:.2}ms finish={finish_ms:.2}ms"
+    );
+}

@@ -166,21 +166,26 @@ public sealed class OverlayRenderer
         Visibility = Visibility.Collapsed,
     };
 
-    // Willow live polygon outline
-    private readonly Path _willowOuter = new()
+    // Willow live polygon outline (incrementally mutated once per frame)
+    private readonly Polygon _willowOuter = new()
     {
         Stroke = new SolidColorBrush(Color.FromArgb(180, 0, 0, 0)),
         StrokeThickness = 2.0,
+        StrokeLineJoin = PenLineJoin.Bevel,
+        Fill = null,
         IsHitTestVisible = false,
         Visibility = Visibility.Collapsed,
     };
-    private readonly Path _willowInner = new()
+    private readonly Polygon _willowInner = new()
     {
         Stroke = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)),
         StrokeThickness = 1.0,
+        StrokeLineJoin = PenLineJoin.Bevel,
+        Fill = null,
         IsHitTestVisible = false,
         Visibility = Visibility.Collapsed,
     };
+    private bool _willowHasLiveTip;
 
     // Lasso polygon outline
     private readonly Path _lassoOuter = new()
@@ -772,19 +777,87 @@ public sealed class OverlayRenderer
         }
     }
 
+    public void ClearWillowPolygon()
+    {
+        if (_willowOuter.Points.Count > 0)
+        {
+            _willowOuter.Points.Clear();
+            _willowInner.Points.Clear();
+        }
+        _willowHasLiveTip = false;
+        _willowOuter.Visibility = Visibility.Collapsed;
+        _willowInner.Visibility = Visibility.Collapsed;
+    }
+
+    public void SetWillowPolygon(IReadOnlyList<Point> committedViewPoints, Point? liveTip)
+    {
+        var outer = new PointCollection();
+        var inner = new PointCollection();
+        for (int i = 0; i < committedViewPoints.Count; i++)
+        {
+            Point p = committedViewPoints[i];
+            outer.Add(p);
+            inner.Add(p);
+        }
+        _willowHasLiveTip = false;
+        if (liveTip is { } tip && (outer.Count == 0 ||
+            Math.Abs(outer[^1].X - tip.X) > 0.01 || Math.Abs(outer[^1].Y - tip.Y) > 0.01))
+        {
+            outer.Add(tip);
+            inner.Add(tip);
+            _willowHasLiveTip = true;
+        }
+        _willowOuter.Points = outer;
+        _willowInner.Points = inner;
+        Visibility vis = outer.Count >= 2 ? Visibility.Visible : Visibility.Collapsed;
+        _willowOuter.Visibility = vis;
+        _willowInner.Visibility = vis;
+    }
+
+    public void AppendWillowPoints(ReadOnlySpan<Point> newCommitted, Point? liveTip)
+    {
+        var outer = _willowOuter.Points;
+        var inner = _willowInner.Points;
+        if (newCommitted.IsEmpty && _willowHasLiveTip && liveTip is { } sameTip && outer.Count > 0 &&
+            Math.Abs(outer[^1].X - sameTip.X) <= 0.01 && Math.Abs(outer[^1].Y - sameTip.Y) <= 0.01)
+        {
+            return;
+        }
+        if (_willowHasLiveTip && outer.Count > 0)
+        {
+            outer.RemoveAt(outer.Count - 1);
+            inner.RemoveAt(inner.Count - 1);
+            _willowHasLiveTip = false;
+        }
+        for (int i = 0; i < newCommitted.Length; i++)
+        {
+            Point p = newCommitted[i];
+            outer.Add(p);
+            inner.Add(p);
+        }
+        if (liveTip is { } tip && (outer.Count == 0 ||
+            Math.Abs(outer[^1].X - tip.X) > 0.01 || Math.Abs(outer[^1].Y - tip.Y) > 0.01))
+        {
+            outer.Add(tip);
+            inner.Add(tip);
+            _willowHasLiveTip = true;
+        }
+        Visibility vis = outer.Count >= 2 ? Visibility.Visible : Visibility.Collapsed;
+        if (_willowOuter.Visibility != vis)
+        {
+            _willowOuter.Visibility = vis;
+            _willowInner.Visibility = vis;
+        }
+    }
+
     public void UpdateWillowPolygon(IReadOnlyList<Point>? viewPoints)
     {
         if (viewPoints == null || viewPoints.Count < 2)
         {
-            _willowOuter.Visibility = Visibility.Collapsed;
-            _willowInner.Visibility = Visibility.Collapsed;
+            ClearWillowPolygon();
             return;
         }
-        var geo = BuildPolygonGeometry(viewPoints, closed: true);
-        _willowOuter.Data = geo;
-        _willowInner.Data = BuildPolygonGeometry(viewPoints, closed: true);
-        _willowOuter.Visibility = Visibility.Visible;
-        _willowInner.Visibility = Visibility.Visible;
+        SetWillowPolygon(viewPoints, null);
     }
 
     public void UpdateLassoPolygon(IReadOnlyList<Point>? viewPoints)
@@ -941,11 +1014,14 @@ public sealed class OverlayRenderer
 
     private static PathGeometry BuildPolygonGeometry(IReadOnlyList<Point> points, bool closed)
     {
-        var fig = new PathFigure { StartPoint = points[0], IsClosed = closed, IsFilled = false };
+        var poly = new PolyLineSegment();
+        var pts = poly.Points;
         for (int i = 1; i < points.Count; i++)
         {
-            fig.Segments.Add(new LineSegment { Point = points[i] });
+            pts.Add(points[i]);
         }
+        var fig = new PathFigure { StartPoint = points[0], IsClosed = closed, IsFilled = false };
+        fig.Segments.Add(poly);
         return new PathGeometry { Figures = [fig] };
     }
 
