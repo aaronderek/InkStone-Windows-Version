@@ -14,7 +14,13 @@ internal sealed partial class CompositionTouchpad : IInteractionTrackerOwner, ID
     private Vector3 _position;
     private float _scale = 1;
     private bool _disposed;
+    private bool _interacting;
     private bool _inertia;
+    private bool _pendingRecenter;
+    private bool _rawOverrideActive;
+    private bool _suppressedInteraction;
+    private long _rawOverrideEndedTick;
+    private const long RawOverrideGraceMs = 250;
 
     internal CompositionTouchpad(Visual canvas, Action<Point, Point, double, double> apply)
     {
@@ -32,10 +38,36 @@ internal sealed partial class CompositionTouchpad : IInteractionTrackerOwner, ID
         _tracker.InteractionSources.Add(_source);
     }
 
+    private bool IsRawSuppressed()
+    {
+        if (_rawOverrideActive || _suppressedInteraction) return true;
+        if (_rawOverrideEndedTick == 0) return false;
+        if (Environment.TickCount64 - _rawOverrideEndedTick <= RawOverrideGraceMs) return true;
+        _rawOverrideEndedTick = 0;
+        return false;
+    }
+
+    internal void BeginRawOverride()
+    {
+        _rawOverrideActive = true;
+        _suppressedInteraction = true;
+        _rawOverrideEndedTick = 0;
+        StopInertia();
+    }
+
+    internal void EndRawOverride()
+    {
+        if (!_rawOverrideActive) return;
+        _rawOverrideActive = false;
+        _rawOverrideEndedTick = Environment.TickCount64;
+        if (_inertia) StopInertia();
+        else if (!_interacting) _suppressedInteraction = false;
+    }
+
     public void ValuesChanged(InteractionTracker sender, InteractionTrackerValuesChangedArgs args)
     {
         double ratio = args.Scale / _scale;
-        if (!_disposed && args.RequestId == 0)
+        if (!_disposed && args.RequestId == 0 && !IsRawSuppressed())
         {
             // Tracker position is the viewport's origin in scaled content coordinates. This
             // difference includes the compositor's cursor-centered pinch and two-axis motion.
@@ -48,17 +80,41 @@ internal sealed partial class CompositionTouchpad : IInteractionTrackerOwner, ID
 
     public void IdleStateEntered(InteractionTracker sender, InteractionTrackerIdleStateEnteredArgs args)
     {
+        _interacting = false;
         _inertia = false;
-        if (_disposed || args.RequestId != 0) return;
+        _suppressedInteraction = _rawOverrideActive;
+        bool recenter = args.RequestId == 0 || _pendingRecenter;
+        _pendingRecenter = false;
+        if (_disposed || !recenter) return;
         if (_scale != 1) sender.TryUpdateScale(1, Vector3.Zero);
         if (_position != Vector3.Zero) sender.TryUpdatePosition(Vector3.Zero);
     }
 
-    public void InteractingStateEntered(InteractionTracker sender, InteractionTrackerInteractingStateEnteredArgs args) => _inertia = false;
-    public void InertiaStateEntered(InteractionTracker sender, InteractionTrackerInertiaStateEnteredArgs args) => _inertia = true;
+    public void InteractingStateEntered(InteractionTracker sender, InteractionTrackerInteractingStateEnteredArgs args)
+    {
+        _interacting = true;
+        _inertia = false;
+        if (IsRawSuppressed()) _suppressedInteraction = true;
+    }
+
+    public void InertiaStateEntered(InteractionTracker sender, InteractionTrackerInertiaStateEnteredArgs args)
+    {
+        _interacting = false;
+        _inertia = true;
+        if (IsRawSuppressed())
+        {
+            _suppressedInteraction = true;
+            StopInertia();
+        }
+    }
+
     internal void StopInertia()
     {
-        if (_inertia && !_disposed) _tracker.TryUpdatePosition(_tracker.Position);
+        if (_inertia && !_disposed)
+        {
+            _pendingRecenter = true;
+            _tracker.TryUpdatePosition(_tracker.Position);
+        }
     }
     public void CustomAnimationStateEntered(InteractionTracker sender, InteractionTrackerCustomAnimationStateEnteredArgs args) { }
     public void RequestIgnored(InteractionTracker sender, InteractionTrackerRequestIgnoredArgs args) { }

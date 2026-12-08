@@ -10,6 +10,7 @@ using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
 using InkStone.App.Models;
+using InkStone.App.Models.Core;
 using InkStone.App.Controls.Input;
 using InkStone.App.Native;
 
@@ -42,7 +43,7 @@ public sealed partial class CanvasControl : UserControl
 
     private static readonly Lazy<InputCursor?> TransparentPenCursor = new(TransparentCursor.TryCreate);
     private readonly OverlayRenderer _overlay;
-    private TouchpadRotation? _touchpadRotation;
+    private TouchpadGesture? _touchpadGesture;
     private CompositionTouchpad? _compositionTouchpad;
     private StudioViewModel? _viewModel;
     private bool _isPanelAttached;
@@ -84,9 +85,16 @@ public sealed partial class CanvasControl : UserControl
 
     private double _rotateStartScreen;
     private double? _rotateStartPointerAngle;
-    private RgbColor? _pickPreviousColor;
+
+    private readonly record struct WillowCameraSnapshot(
+        double Zoom, Point Offset, double Rotation, bool FlippedH, bool FlippedV, double Width, double Height);
 
     private readonly List<Point> _willowDocPoints = [];
+    private Point _lastWillowOverlayView;
+    private Point? _willowLiveTipDoc;
+    private int _willowOverlaySyncedCount;
+    private bool _willowOverlayDirty;
+    private WillowCameraSnapshot _willowOverlayCamera;
     private readonly List<Point> _lassoDocPoints = [];
     private Point _gradientStartDoc;
     private Point _gradientEndDoc;
@@ -185,7 +193,7 @@ public sealed partial class CanvasControl : UserControl
         UpdatePenBounds();
         if (!active)
         {
-            _touchpadRotation?.Reset();
+            _touchpadGesture?.Reset();
             _compositionTouchpad?.StopInertia();
             ClearPointerHover();
             CancelActiveGesture();
@@ -277,7 +285,7 @@ public sealed partial class CanvasControl : UserControl
         UpdateAntsTimer();
         RefreshTransformOverlay();
         RefreshCursorOverlay();
-        if (_gesture == GestureState.Pick && _hoverPoint is { } pickHover)
+        if (_gesture == GestureState.Pick && _pickSession.CanResampleOnStateSync && _hoverPoint is { } pickHover)
         {
             SampleColorAt(ViewToDoc(pickHover.Position), pickHover.Position, forceSample: true);
         }
@@ -302,7 +310,18 @@ public sealed partial class CanvasControl : UserControl
         nint window = Microsoft.UI.Win32Interop.GetWindowFromWindowId(root.ContentIslandEnvironment.AppWindowId);
         var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(SurfacePanel);
         _compositionTouchpad ??= new CompositionTouchpad(visual, ApplyTouchpadNavigation);
-        _touchpadRotation ??= new TouchpadRotation(window, IsOverCanvas, RotateBy, IsPenInputWindow);
+        _touchpadGesture ??= new TouchpadGesture(
+            window,
+            TouchpadAnchor,
+            ApplyTouchpadNavigation,
+            IsPenInputWindow,
+            OnRawTouchpadTrackingChanged);
+    }
+
+    private void OnRawTouchpadTrackingChanged(bool active)
+    {
+        if (active) _compositionTouchpad?.BeginRawOverride();
+        else _compositionTouchpad?.EndRawOverride();
     }
 
     private void ApplyTouchpadNavigation(Point before, Point after, double scale, double rotation)
@@ -311,17 +330,16 @@ public sealed partial class CanvasControl : UserControl
         ApplyCameraGesture(before, after, scale, rotation);
     }
 
-    private bool IsOverCanvas(Point clientPixels)
+    private Point? TouchpadAnchor(Point clientPixels)
     {
-        if (_viewModel?.IsGalleryVisible != false || _gesture != GestureState.Idle || XamlRoot is not { } root)
-            return false;
-        if (VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(p => p.IsLightDismissEnabled || p.Child is ContentDialog))
-            return false;
+        if (!_isWindowActive || _viewModel?.IsGalleryVisible != false || _gesture != GestureState.Idle || XamlRoot is not { } root)
+            return null;
         Point at = new(clientPixels.X / root.RasterizationScale, clientPixels.Y / root.RasterizationScale);
+        if (!IsSurfaceAtPoint(at)) return null;
         Point local = root.Content.TransformToVisual(SurfacePanel).TransformPoint(at);
         if (local.X < 0 || local.Y < 0 || local.X >= SurfacePanel.ActualWidth || local.Y >= SurfacePanel.ActualHeight)
-            return false;
-        return true;
+            return null;
+        return local;
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -330,8 +348,8 @@ public sealed partial class CanvasControl : UserControl
         SuspendPenInput();
         ClearPointerHover();
         CancelActiveGesture();
-        _touchpadRotation?.Dispose();
-        _touchpadRotation = null;
+        _touchpadGesture?.Dispose();
+        _touchpadGesture = null;
         _compositionTouchpad?.Dispose();
         _compositionTouchpad = null;
         _antsTimer.Stop();
@@ -383,7 +401,7 @@ public sealed partial class CanvasControl : UserControl
     {
         if (_isRenderingHooked || !IsLoaded || !_isPanelAttached ||
             _viewModel is not { IsGalleryVisible: false } viewModel ||
-            (!_viewportUpdatePending && !viewModel.Session.IsPresentDirty())) return;
+            (!_viewportUpdatePending && !_willowOverlayDirty && !viewModel.Session.IsPresentDirty())) return;
         CancelRenderRetry(resetBackoff: false);
         CompositionTarget.Rendering += OnCompositionTargetRendering;
         _isRenderingHooked = true;
@@ -406,6 +424,12 @@ public sealed partial class CanvasControl : UserControl
                 SubmitViewport(viewModel);
             }
 
+            if (_willowOverlayDirty)
+            {
+                _willowOverlayDirty = false;
+                UpdateWillowOverlay();
+            }
+
             var session = viewModel.Session;
             if (session.IsPresentDirty())
             {
@@ -423,7 +447,7 @@ public sealed partial class CanvasControl : UserControl
                     return;
                 }
             }
-            if (_viewportUpdatePending) return;
+            if (_viewportUpdatePending || _willowOverlayDirty) return;
         }
         StopFrameCallbacks();
     }
@@ -513,6 +537,7 @@ public sealed partial class CanvasControl : UserControl
 
     // ── Camera & Coordinate Transforms (1:1 parity with macOS CanvasStage) ──
     private Point ViewCenter => new(SurfacePanel.ActualWidth * 0.5, SurfacePanel.ActualHeight * 0.5);
+    private CanvasCameraState CameraState => new(_offset.X, _offset.Y, _zoom, _rotation, _flippedH, _flippedV);
 
     private Point DocToView(Point doc)
     {
@@ -615,14 +640,15 @@ public sealed partial class CanvasControl : UserControl
         QueueViewportUpdate();
     }
 
-    public void RotateBy(double deltaScreenRadians) => SetScreenRotation(ScreenRotation + deltaScreenRadians);
+    public void RotateBy(double deltaScreenRadians, Point? anchor = null) =>
+        SetScreenRotation(ScreenRotation + deltaScreenRadians, anchor);
 
-    public void SetScreenRotation(double screenRadians)
+    public void SetScreenRotation(double screenRadians, Point? anchor = null)
     {
-        Point a = ViewCenter;
-        Point docA = ViewToDoc(a);
-        _rotation = NormalizeAngle((_flippedH != _flippedV) ? -screenRadians : screenRadians);
-        Reanchor(docA, a);
+        Point a = anchor ?? ViewCenter;
+        var next = CanvasCameraTransform.SetScreenRotation(CameraState, screenRadians, a.X, a.Y);
+        _offset = new Point(next.OffsetX, next.OffsetY);
+        _rotation = next.Rotation;
         _isFitted = false;
         QueueViewportUpdate();
     }
@@ -742,7 +768,7 @@ public sealed partial class CanvasControl : UserControl
     private void HandlePointerPressed(CanvasPointerEvent e)
     {
         _compositionTouchpad?.StopInertia();
-        _touchpadRotation?.Reset();
+        _touchpadGesture?.Reset();
         if (_viewModel == null || _gesture != GestureState.Idle) return;
         _viewModel.MarkUserActivity();
         Focus(FocusState.Programmatic);
@@ -984,7 +1010,6 @@ public sealed partial class CanvasControl : UserControl
 
             case GestureState.Willow:
                 PushIntermediateWillowPoints(e);
-                UpdateWillowOverlay();
                 break;
 
             case GestureState.Lasso:
@@ -1057,10 +1082,9 @@ public sealed partial class CanvasControl : UserControl
                 break;
 
             case GestureState.Willow:
-                PushIntermediateWillowPoints(e);
+                PushIntermediateWillowPoints(e, updateOverlay: false);
                 _viewModel.Session.FinishWillow();
-                _willowDocPoints.Clear();
-                _overlay.UpdateWillowPolygon(null);
+                ClearWillowOverlayState();
                 _viewModel.SyncFromEngine();
                 break;
 
@@ -1198,7 +1222,8 @@ public sealed partial class CanvasControl : UserControl
 
     private void OnManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
     {
-        if (e.PointerDeviceType != PointerDeviceType.Touch) return;
+        if (e.PointerDeviceType != PointerDeviceType.Touch || !_isWindowActive || _viewModel?.IsGalleryVisible != false)
+            return;
         Point center = e.Position;
         var before = new Point(center.X - e.Delta.Translation.X, center.Y - e.Delta.Translation.Y);
         ApplyCameraGesture(before, center, e.Delta.Scale, e.Delta.Rotation * Math.PI / 180.0);
@@ -1207,16 +1232,17 @@ public sealed partial class CanvasControl : UserControl
 
     private void ApplyCameraGesture(Point before, Point after, double scale, double screenRotation)
     {
-        if (before == after && scale == 1 && screenRotation == 0) return;
-        Point doc = ViewToDoc(before);
-        _zoom = Math.Clamp(_zoom * scale, 0.0125, 32.0);
-        Reanchor(doc, after);
-        if (screenRotation != 0)
-        {
-            // Pan and pinch follow the fingers. A twist turns around the visible canvas center.
-            RotateBy(screenRotation);
-            return;
-        }
+        var current = CameraState;
+        var next = CanvasCameraTransform.ApplyGesture(
+            current,
+            before.X, before.Y,
+            after.X, after.Y,
+            scale,
+            screenRotation);
+        if (next == current) return;
+        _offset = new Point(next.OffsetX, next.OffsetY);
+        _zoom = next.Zoom;
+        _rotation = next.Rotation;
         _isFitted = false;
         QueueViewportUpdate();
     }
@@ -1257,7 +1283,7 @@ public sealed partial class CanvasControl : UserControl
         RequestFrame();
     }
 
-    private void PushIntermediateWillowPoints(CanvasPointerEvent e)
+    private void PushIntermediateWillowPoints(CanvasPointerEvent e, bool updateOverlay = true)
     {
         if (_viewModel == null) return;
         var raw = e.GetHistory();
@@ -1267,11 +1293,21 @@ public sealed partial class CanvasControl : UserControl
         foreach (var point in e.ContactHistory(raw))
         {
             Point doc = ViewToDoc(point.Position);
-            _willowDocPoints.Add(doc);
             points[written++] = new InkPoint((float)doc.X, (float)doc.Y);
+            if (updateOverlay)
+            {
+                if (_willowDocPoints.Count == 0 ||
+                    double.Hypot(point.Position.X - _lastWillowOverlayView.X, point.Position.Y - _lastWillowOverlayView.Y) >= 2.0)
+                {
+                    _willowDocPoints.Add(doc);
+                    _lastWillowOverlayView = point.Position;
+                }
+                _willowLiveTipDoc = doc;
+            }
         }
         if (written == 0) return;
         _viewModel.Session.AppendWillow(points[..written]);
+        if (updateOverlay) _willowOverlayDirty = true;
         RequestFrame();
     }
 
@@ -1375,11 +1411,10 @@ public sealed partial class CanvasControl : UserControl
         _hasLastPenSample = false;
         ResetShortcutGestureKeys();
         if (_viewModel != null) _viewModel.LiveTipDirectionRadians = null;
-        _willowDocPoints.Clear();
+        ClearWillowOverlayState();
         _lassoDocPoints.Clear();
         ResetPickState();
         _overlay.HideResizePreview();
-        _overlay.UpdateWillowPolygon(null);
         _overlay.UpdateLassoPolygon(null);
         _overlay.UpdateGradientGuide(null, null, InkGradientOp.Linear, default, default);
         HideTransientHud();
@@ -1576,8 +1611,8 @@ public sealed partial class CanvasControl : UserControl
             return;
 
         // Capture routes moves over sibling controls to SurfacePanel. Use the real hit target for the pen tip.
-        if (point.PointerDeviceType == PointerDeviceType.Pen && _activePointerId == point.PointerId &&
-            !IsSurfaceAtViewPoint(p))
+        if (_isPenCursorSuppressed && point.PointerDeviceType == PointerDeviceType.Pen &&
+            _activePointerId == point.PointerId && !IsSurfaceAtViewPoint(p))
         {
             ClearPointerHover();
             return;
@@ -1734,11 +1769,50 @@ public sealed partial class CanvasControl : UserControl
         SetPenCursorSuppressed(isPen);
     }
 
+    private WillowCameraSnapshot CaptureWillowCamera() =>
+        new(_zoom, _offset, _rotation, _flippedH, _flippedV, SurfacePanel.ActualWidth, SurfacePanel.ActualHeight);
+
+    private void ClearWillowOverlayState()
+    {
+        _willowOverlayDirty = false;
+        _willowDocPoints.Clear();
+        _willowLiveTipDoc = null;
+        _willowOverlaySyncedCount = 0;
+        _overlay.ClearWillowPolygon();
+    }
+
     private void UpdateWillowOverlay()
     {
-        List<Point> viewPts = new(_willowDocPoints.Count);
-        foreach (var d in _willowDocPoints) viewPts.Add(DocToView(d));
-        _overlay.UpdateWillowPolygon(viewPts);
+        if (_willowDocPoints.Count == 0)
+        {
+            _overlay.ClearWillowPolygon();
+            _willowOverlaySyncedCount = 0;
+            return;
+        }
+        var camera = CaptureWillowCamera();
+        Point? liveTipView = _willowLiveTipDoc is { } tipDoc ? DocToView(tipDoc) : null;
+        if (camera != _willowOverlayCamera || _willowOverlaySyncedCount > _willowDocPoints.Count)
+        {
+            _willowOverlayCamera = camera;
+            List<Point> viewPts = new(_willowDocPoints.Count);
+            foreach (var d in _willowDocPoints) viewPts.Add(DocToView(d));
+            _overlay.SetWillowPolygon(viewPts, liveTipView);
+            _willowOverlaySyncedCount = _willowDocPoints.Count;
+            return;
+        }
+        int delta = _willowDocPoints.Count - _willowOverlaySyncedCount;
+        if (delta == 0)
+        {
+            _overlay.AppendWillowPoints([], liveTipView);
+            return;
+        }
+        Span<Point> newPts = delta <= 64 ? stackalloc Point[delta] : new Point[delta];
+        for (int i = 0; i < delta; i++)
+        {
+            newPts[i] = DocToView(_willowDocPoints[_willowOverlaySyncedCount + i]);
+        }
+        _willowOverlaySyncedCount = _willowDocPoints.Count;
+        _overlay.AppendWillowPoints(newPts, liveTipView);
     }
 
     private void UpdateLassoOverlay()

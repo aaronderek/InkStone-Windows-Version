@@ -11,8 +11,19 @@ internal sealed class WinUiPenInput
     private readonly Action<WinUiPenInput, int, PenEvent, CanvasPointerEvent> _deliver;
     private readonly Action<WinUiPenInput> _connectionFailed;
     private int _epoch;
+    private readonly object _queueLock = new();
+    private List<(int Epoch, PenEvent Kind, CanvasPointerEvent Packet)> _pending = new(16);
+    private List<(int Epoch, PenEvent Kind, CanvasPointerEvent Packet)> _drainScratch = new(16);
+    private bool _drainQueued;
+    private bool _draining;
+    private readonly DispatcherQueueHandler _drainHandler;
 
-    internal void Invalidate() => Interlocked.Increment(ref _epoch);
+    internal void Invalidate()
+    {
+        Interlocked.Increment(ref _epoch);
+        lock (_queueLock) _pending.Clear();
+    }
+
     internal bool IsCurrent(int epoch) => epoch == Volatile.Read(ref _epoch);
     private readonly SwapChainPanel _panel;
     private readonly DispatcherQueue _uiQueue;
@@ -29,6 +40,7 @@ internal sealed class WinUiPenInput
         _connectionFailed = connectionFailed;
         _panel = panel;
         _uiQueue = uiQueue;
+        _drainHandler = Drain;
         _thread = DispatcherQueueController.CreateOnDedicatedThread();
         _thread.DispatcherQueue.TryEnqueue(Connect);
     }
@@ -71,10 +83,89 @@ internal sealed class WinUiPenInput
         // Snapshot coalesced history while the input message is current.
         bool sample = kind is PenEvent.Pressed or PenEvent.Released ||
             (kind == PenEvent.Moved && point.IsInContact);
-        var packet = new CanvasPointerEvent(point, e.KeyModifiers,
-            sample ? e.GetIntermediatePoints().Select(CanvasPoint.Read).ToArray() : []);
-        _uiQueue.TryEnqueue(() => _deliver(this, epoch, kind, packet));
+        CanvasPoint[] history = [];
+        if (sample)
+        {
+            var raw = e.GetIntermediatePoints();
+            int count = raw.Count;
+            if (count > 0)
+            {
+                history = new CanvasPoint[count];
+                for (int i = 0; i < count; i++) history[i] = CanvasPoint.Read(raw[i]);
+            }
+        }
+        var packet = new CanvasPointerEvent(point, e.KeyModifiers, history);
+        bool schedule = false;
+        lock (_queueLock)
+        {
+            // Coalesce consecutive non-contact hover moves so hover traffic cannot flood the UI queue.
+            if (kind == PenEvent.Moved && !point.IsInContact && _pending.Count > 0)
+            {
+                var last = _pending[^1];
+                if (last.Epoch == epoch && last.Kind == PenEvent.Moved &&
+                    !last.Packet.Current.IsInContact && last.Packet.Current.PointerId == point.PointerId)
+                {
+                    _pending[^1] = (epoch, kind, packet);
+                }
+                else
+                {
+                    _pending.Add((epoch, kind, packet));
+                }
+            }
+            else
+            {
+                _pending.Add((epoch, kind, packet));
+            }
+            if (!_drainQueued)
+            {
+                _drainQueued = true;
+                schedule = true;
+            }
+        }
+        if (schedule && !_uiQueue.TryEnqueue(_drainHandler))
+        {
+            lock (_queueLock) _drainQueued = false;
+        }
         e.Handled = true;
+    }
+
+    private void Drain()
+    {
+        List<(int Epoch, PenEvent Kind, CanvasPointerEvent Packet)> batch;
+        bool usingScratch = false;
+        lock (_queueLock)
+        {
+            _drainQueued = false;
+            if (_pending.Count == 0) return;
+            if (!_draining)
+            {
+                (_pending, _drainScratch) = (_drainScratch, _pending);
+                batch = _drainScratch;
+                usingScratch = true;
+            }
+            else
+            {
+                batch = [.. _pending];
+                _pending.Clear();
+            }
+        }
+        bool prevDraining = _draining;
+        _draining = true;
+        try
+        {
+            foreach (var (epoch, kind, packet) in batch)
+            {
+                if (IsCurrent(epoch))
+                {
+                    _deliver(this, epoch, kind, packet);
+                }
+            }
+        }
+        finally
+        {
+            if (usingScratch) batch.Clear();
+            _draining = prevDraining;
+        }
     }
 
     public void SetCursorSuppressed(bool suppressed) => _thread.DispatcherQueue.TryEnqueue(() =>

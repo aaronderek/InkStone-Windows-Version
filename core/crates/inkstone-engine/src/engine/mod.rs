@@ -33,7 +33,7 @@ use crate::undo::{
     HistoryContents, HistoryEntry, Snapshot, UndoArchive, UndoArchiveStore, HOT_UNDO_BUDGET_BYTES,
     MAX_UNDO_STEPS,
 };
-use crate::willow::WillowStroke;
+use crate::willow::{WillowStroke, WillowTileUpdate};
 
 use self::transform::Floating;
 
@@ -1585,6 +1585,12 @@ impl<G: GpuBackend> Engine<G> {
         if updating.is_empty() {
             return Ok(());
         }
+        let needs_display = viewport.is_some() && !(stroke.on_mask && self.solo_mask);
+        let roots = if needs_display {
+            self.doc.roots.clone()
+        } else {
+            Vec::new()
+        };
         for key in updating {
             let orig = self
                 .doc
@@ -1592,24 +1598,34 @@ impl<G: GpuBackend> Engine<G> {
                 .get(&stroke.layer)
                 .and_then(|l| l.plane_tile(stroke.on_mask, key))
                 .cloned();
-            let rendered = stroke.render_tile(
+            match stroke.render_tile_status(
                 key,
                 orig.as_ref(),
                 self.mask.as_ref(),
                 self.gpu.as_ref(),
                 batch,
-            )?;
-            if let Some(result) = rendered {
-                if viewport.is_some() && !(stroke.on_mask && self.solo_mask) {
-                    let merged = match stroke.display_tiles.get(&key) {
-                        Some(existing) => existing.clone(),
-                        None => self.gpu.alloc_tile()?,
-                    };
-                    self.gpu.fill_tex(batch, &merged, [0.0; 4]);
-                    self.scratch_index = 0;
-                    let roots = self.doc.roots.clone();
-                    self.compose(&roots, key, batch, &merged, Some((stroke.layer, &result)))?;
-                    stroke.display_tiles.insert(key, merged);
+            )? {
+                WillowTileUpdate::Empty => {}
+                WillowTileUpdate::Unchanged(result) => {
+                    if needs_display && !stroke.display_tiles.contains_key(&key) {
+                        let merged = self.gpu.alloc_tile()?;
+                        self.gpu.fill_tex(batch, &merged, [0.0; 4]);
+                        self.scratch_index = 0;
+                        self.compose(&roots, key, batch, &merged, Some((stroke.layer, &result)))?;
+                        stroke.display_tiles.insert(key, merged);
+                    }
+                }
+                WillowTileUpdate::Updated(result) => {
+                    if needs_display {
+                        let merged = match stroke.display_tiles.get(&key) {
+                            Some(existing) => existing.clone(),
+                            None => self.gpu.alloc_tile()?,
+                        };
+                        self.gpu.fill_tex(batch, &merged, [0.0; 4]);
+                        self.scratch_index = 0;
+                        self.compose(&roots, key, batch, &merged, Some((stroke.layer, &result)))?;
+                        stroke.display_tiles.insert(key, merged);
+                    }
                 }
             }
         }
@@ -1688,84 +1704,97 @@ impl<G: GpuBackend> Engine<G> {
         batch: &mut G::Batch,
         replacing: Option<(Uuid, &G::Texture)>,
     ) -> InkResult<Option<G::Texture>> {
-        let Some(layer) = self.doc.layers.get(&id).cloned() else {
+        let Some(layer) = self.doc.layers.get(&id) else {
             return Ok(None);
         };
         if !layer.info.visible {
             return Ok(None);
         }
+        let kind = layer.info.kind;
         let preview_is_mask = replacing.map(|(lid, _)| lid) == Some(id)
             && self.doc.editing_mask()
             && self.doc.active == id;
-        let source = self.raw_content(
-            &layer,
-            key,
-            batch,
-            if preview_is_mask { None } else { replacing },
-        )?;
-        let Some(source) = source else {
-            return Ok(None);
+        let paint_tile = if kind == LayerKind::Paint {
+            layer.tiles.get(&key).cloned()
+        } else {
+            None
         };
-        if let Some(mask) = &layer.layer_mask {
+        let children = if kind == LayerKind::Group {
+            layer.info.children.clone()
+        } else {
+            Vec::new()
+        };
+        let mask_info = layer.layer_mask.as_ref().and_then(|mask| {
             if mask.enabled {
-                let moved_mask = if self.doc.editing_mask() {
-                    self.transformed_tile(id, key, batch)?
-                } else {
-                    None
-                };
-                let coverage = if preview_is_mask {
-                    replacing.map(|(_, t)| t.clone())
-                } else {
-                    moved_mask.or_else(|| mask.tiles.get(&key).cloned())
-                };
-                if coverage.is_none() {
-                    if mask.background == 255 {
-                        return Ok(Some(source));
-                    }
-                    if mask.background == 0 {
-                        return Ok(None);
-                    }
-                }
-                let result = self.temp_tile()?;
-                let cov_tex = coverage.as_ref().unwrap_or(&mask.base);
-                self.gpu
-                    .dispatch_apply_layer_mask(batch, &result, &source, cov_tex);
-                return Ok(Some(result));
+                Some((
+                    mask.background,
+                    mask.tiles.get(&key).cloned(),
+                    mask.base.clone(),
+                ))
+            } else {
+                None
             }
-        }
-        Ok(Some(source))
-    }
-
-    fn raw_content(
-        &mut self,
-        layer: &crate::document::Layer<G::Texture>,
-        key: TileKey,
-        batch: &mut G::Batch,
-        preview: Option<(Uuid, &G::Texture)>,
-    ) -> InkResult<Option<G::Texture>> {
-        let id = layer.info.id;
-        match layer.info.kind {
-            LayerKind::Paper => Ok(Some(self.gpu.paper_tile())),
+        });
+        let preview = if preview_is_mask { None } else { replacing };
+        let source = match kind {
+            LayerKind::Paper => Some(self.gpu.paper_tile()),
             LayerKind::Paint => {
                 if let Some((pid, tile)) = preview {
                     if pid == id {
-                        return Ok(Some(tile.clone()));
+                        Some(tile.clone())
+                    } else if !self.doc.editing_mask() {
+                        match self.transformed_tile(id, key, batch)? {
+                            Some(t) => Some(t),
+                            None => paint_tile,
+                        }
+                    } else {
+                        paint_tile
                     }
-                }
-                if !self.doc.editing_mask() {
-                    if let Some(tile) = self.transformed_tile(id, key, batch)? {
-                        return Ok(Some(tile));
+                } else if !self.doc.editing_mask() {
+                    match self.transformed_tile(id, key, batch)? {
+                        Some(t) => Some(t),
+                        None => paint_tile,
                     }
+                } else {
+                    paint_tile
                 }
-                Ok(layer.tiles.get(&key).cloned())
             }
             LayerKind::Group => {
                 let dest = self.temp_tile()?;
                 self.gpu.fill_tex(batch, &dest, [0.0; 4]);
-                self.compose(&layer.info.children, key, batch, &dest, preview)?;
-                Ok(Some(dest))
+                self.compose(&children, key, batch, &dest, preview)?;
+                Some(dest)
             }
+        };
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        if let Some((background, mask_tile, mask_base)) = mask_info {
+            let moved_mask = if self.doc.editing_mask() {
+                self.transformed_tile(id, key, batch)?
+            } else {
+                None
+            };
+            let coverage = if preview_is_mask {
+                replacing.map(|(_, t)| t.clone())
+            } else {
+                moved_mask.or(mask_tile)
+            };
+            if coverage.is_none() {
+                if background == 255 {
+                    return Ok(Some(source));
+                }
+                if background == 0 {
+                    return Ok(None);
+                }
+            }
+            let result = self.temp_tile()?;
+            let cov_tex = coverage.as_ref().unwrap_or(&mask_base);
+            self.gpu
+                .dispatch_apply_layer_mask(batch, &result, &source, cov_tex);
+            return Ok(Some(result));
         }
+        Ok(Some(source))
     }
 
     pub(crate) fn transformed_tile(
@@ -1835,70 +1864,81 @@ impl<G: GpuBackend> Engine<G> {
                     && !has_visible_clips
                     && !previewing_isolated
                 {
-                    if let Some(layer) = self.doc.layers.get(&base_id).cloned() {
-                        if layer.info.visible && layer.info.opacity > 0.0 {
-                            let preview_is_mask = replacing.map(|(lid, _)| lid) == Some(base_id)
-                                && self.doc.editing_mask()
-                                && self.doc.active == base_id;
-                            let mut skip_group = false;
-                            let mut effective_mask: Option<G::Texture> = None;
-                            if let Some(mask) = &layer.layer_mask {
+                    if base.visible && base.opacity > 0.0 {
+                        let mask_info = self
+                            .doc
+                            .layers
+                            .get(&base_id)
+                            .and_then(|l| l.layer_mask.as_ref())
+                            .and_then(|mask| {
                                 if mask.enabled {
-                                    let moved_mask = if self.doc.editing_mask() {
-                                        self.transformed_tile(base_id, key, batch)?
-                                    } else {
-                                        None
-                                    };
-                                    let coverage = if preview_is_mask {
-                                        replacing.map(|(_, t)| t.clone())
-                                    } else {
-                                        moved_mask.or_else(|| mask.tiles.get(&key).cloned())
-                                    };
-                                    match coverage {
-                                        Some(cov) => effective_mask = Some(cov),
-                                        None if mask.background == 0 => skip_group = true,
-                                        None if mask.background == 255 => {}
-                                        None => effective_mask = Some(mask.base.clone()),
-                                    }
-                                }
-                            }
-                            if !skip_group {
-                                let child_replacing = if preview_is_mask { None } else { replacing };
-                                let opacity = layer.info.opacity.clamp(0.0, 1.0);
-                                if (opacity - 1.0).abs() <= f32::EPSILON && effective_mask.is_none()
-                                {
-                                    // Fast path: 100% opaque unmasked pass-through composites
-                                    // children directly onto `dst` with zero temp tiles.
-                                    self.compose(
-                                        &layer.info.children,
-                                        key,
-                                        batch,
-                                        dst,
-                                        child_replacing,
-                                    )?;
+                                    Some((
+                                        mask.background,
+                                        mask.tiles.get(&key).cloned(),
+                                        mask.base.clone(),
+                                    ))
                                 } else {
-                                    // General pass-through: compose children against a copy of the
-                                    // real backdrop, then linearly mix by `opacity * mask`.
-                                    let saved_backdrop = self.temp_tile()?;
-                                    let group_buf = self.temp_tile()?;
-                                    self.gpu.copy_full_tile(batch, dst, &saved_backdrop);
-                                    self.gpu.copy_full_tile(batch, dst, &group_buf);
-                                    self.compose(
-                                        &layer.info.children,
-                                        key,
-                                        batch,
-                                        &group_buf,
-                                        child_replacing,
-                                    )?;
-                                    self.gpu.dispatch_pass_through_mix(
-                                        batch,
-                                        dst,
-                                        &saved_backdrop,
-                                        &group_buf,
-                                        effective_mask.as_ref(),
-                                        opacity,
-                                    );
+                                    None
                                 }
+                            });
+                        let preview_is_mask = replacing.map(|(lid, _)| lid) == Some(base_id)
+                            && self.doc.editing_mask()
+                            && self.doc.active == base_id;
+                        let mut skip_group = false;
+                        let mut effective_mask: Option<G::Texture> = None;
+                        if let Some((background, mask_tile, mask_base)) = mask_info {
+                            let moved_mask = if self.doc.editing_mask() {
+                                self.transformed_tile(base_id, key, batch)?
+                            } else {
+                                None
+                            };
+                            let coverage = if preview_is_mask {
+                                replacing.map(|(_, t)| t.clone())
+                            } else {
+                                moved_mask.or(mask_tile)
+                            };
+                            match coverage {
+                                Some(cov) => effective_mask = Some(cov),
+                                None if background == 0 => skip_group = true,
+                                None if background == 255 => {}
+                                None => effective_mask = Some(mask_base),
+                            }
+                        }
+                        if !skip_group {
+                            let child_replacing = if preview_is_mask { None } else { replacing };
+                            let opacity = base.opacity.clamp(0.0, 1.0);
+                            if (opacity - 1.0).abs() <= f32::EPSILON && effective_mask.is_none() {
+                                // Fast path: 100% opaque unmasked pass-through composites
+                                // children directly onto `dst` with zero temp tiles.
+                                self.compose(
+                                    &base.children,
+                                    key,
+                                    batch,
+                                    dst,
+                                    child_replacing,
+                                )?;
+                            } else {
+                                // General pass-through: compose children against a copy of the
+                                // real backdrop, then linearly mix by `opacity * mask`.
+                                let saved_backdrop = self.temp_tile()?;
+                                let group_buf = self.temp_tile()?;
+                                self.gpu.copy_full_tile(batch, dst, &saved_backdrop);
+                                self.gpu.copy_full_tile(batch, dst, &group_buf);
+                                self.compose(
+                                    &base.children,
+                                    key,
+                                    batch,
+                                    &group_buf,
+                                    child_replacing,
+                                )?;
+                                self.gpu.dispatch_pass_through_mix(
+                                    batch,
+                                    dst,
+                                    &saved_backdrop,
+                                    &group_buf,
+                                    effective_mask.as_ref(),
+                                    opacity,
+                                );
                             }
                         }
                     }

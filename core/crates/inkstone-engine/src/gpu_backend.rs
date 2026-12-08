@@ -118,6 +118,18 @@ pub trait GpuBackend: Send + Sync + 'static {
         row_bytes: usize,
     ) -> InkResult<()>;
 
+    fn upload_r8_in_batch(
+        &self,
+        _batch: &mut Self::Batch,
+        tex: &Self::Texture,
+        w: u32,
+        h: u32,
+        data: &[u8],
+        row_bytes: usize,
+    ) -> InkResult<()> {
+        self.upload_r8(tex, 0, 0, w, h, data, row_bytes)
+    }
+
     fn upload_rgba32f(
         &self,
         tex: &Self::Texture,
