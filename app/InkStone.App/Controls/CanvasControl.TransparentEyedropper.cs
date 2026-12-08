@@ -16,10 +16,7 @@ namespace InkStone.App.Controls;
 /// </summary>
 public sealed partial class CanvasControl
 {
-    private RgbColor? _pickLastSampledColor;
-    private bool _pickDidSample;
-    private (int X, int Y)? _pickLastDocPixel;
-    private bool _pickShowedHiddenToast;
+    private readonly EyedropperPickSession _pickSession = new();
     private readonly RenderErrorBackoffPolicy _renderErrorBackoff = new();
     private DispatcherQueueTimer? _renderRetryTimer;
 
@@ -203,11 +200,7 @@ public sealed partial class CanvasControl
         _activePointerId = pointerId;
         e.Capture();
 
-        _pickPreviousColor = _viewModel.IsTransparentForeground ? null : _viewModel.ForegroundColor;
-        _pickLastSampledColor = null;
-        _pickDidSample = false;
-        _pickLastDocPixel = null;
-        _pickShowedHiddenToast = false;
+        _pickSession.Begin(_viewModel.IsTransparentForeground ? null : _viewModel.ForegroundColor);
 
         RefreshCursorOverlay();
         SampleColorAt(doc, view, forceSample: true);
@@ -218,71 +211,46 @@ public sealed partial class CanvasControl
     {
         if (_viewModel == null) return;
 
-        string? badgeText = _viewModel.IsEditingMask
-            ? "蒙版"
-            : (_viewModel.EyedropperSampleSource == InkEyedropperSampleSource.CurrentLayer ? "当前图层" : null);
-
-        bool hiddenCurrentLayer = !_viewModel.IsEditingMask
-            && _viewModel.EyedropperSampleSource == InkEyedropperSampleSource.CurrentLayer
-            && !_viewModel.IsActiveLayerEffectivelyVisible;
-
-        if (hiddenCurrentLayer)
-        {
-            if (!_pickShowedHiddenToast)
-            {
-                _pickShowedHiddenToast = true;
-                _viewModel.RaiseNotification("当前图层已隐藏");
-            }
-            _pickLastSampledColor = null;
-            _overlay.UpdateEyedropper(view, _pickPreviousColor, sampledColor: null, badgeText: badgeText);
-            return;
-        }
-
-        int ix = (int)Math.Floor(doc.X);
-        int iy = (int)Math.Floor(doc.Y);
-        if (forceSample || _pickLastDocPixel != (ix, iy))
-        {
-            _pickLastDocPixel = (ix, iy);
-            RgbColor? sampled = _viewModel.Session.SampleColor(
-                (float)doc.X,
-                (float)doc.Y,
-                _viewModel.EyedropperSampleSource,
-                _viewModel.IsEditingMask);
-
-            if (sampled is { } c)
-            {
-                _pickLastSampledColor = c;
-                _pickDidSample = true;
-                _viewModel.SetForegroundColor(c, remember: false);
-            }
-            else
-            {
-                // Transparent hit: non-destructive (preserves previous FG / transparent state)
-                _pickLastSampledColor = null;
-            }
-        }
-
-        _overlay.UpdateEyedropper(view, _pickPreviousColor, _pickLastSampledColor, badgeText);
+        _pickSession.Sample(
+            doc.X,
+            doc.Y,
+            forceSample,
+            _viewModel.IsEditingMask,
+            _viewModel.EyedropperSampleSource,
+            _viewModel.IsActiveLayerEffectivelyVisible,
+            _viewModel.IsTransparentForeground,
+            _viewModel.ForegroundColor,
+            _viewModel.Session.SampleColor,
+            c => _viewModel.SetForegroundColor(c, remember: false),
+            _viewModel.RaiseNotification,
+            (prev, sampled, badge) => _overlay.UpdateEyedropper(view, prev, sampled, badge));
     }
 
     private void FinishPickGesture(Point doc, Point view)
     {
         if (_viewModel == null) return;
-        SampleColorAt(doc, view, forceSample: false);
-        if (_pickDidSample)
+        bool didSample = _pickSession.Finish(
+            doc.X,
+            doc.Y,
+            _viewModel.IsEditingMask,
+            _viewModel.EyedropperSampleSource,
+            _viewModel.IsActiveLayerEffectivelyVisible,
+            _viewModel.IsTransparentForeground,
+            _viewModel.ForegroundColor,
+            _viewModel.Session.SampleColor,
+            c => _viewModel.SetForegroundColor(c, remember: false),
+            _viewModel.RaiseNotification,
+            (prev, sampled, badge) => _overlay.UpdateEyedropper(view, prev, sampled, badge),
+            _overlay.HideEyedropper);
+        _gesture = GestureState.Idle;
+        if (didSample)
         {
-            _viewModel.RememberCurrentColor();
+            _viewModel.CommitForegroundColor(remember: true);
         }
-        ResetPickState();
     }
 
     private void ResetPickState()
     {
-        _pickPreviousColor = null;
-        _pickLastSampledColor = null;
-        _pickDidSample = false;
-        _pickLastDocPixel = null;
-        _pickShowedHiddenToast = false;
-        _overlay.HideEyedropper();
+        _pickSession.Reset(_overlay.HideEyedropper);
     }
 }

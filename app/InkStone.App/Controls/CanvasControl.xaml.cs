@@ -85,7 +85,6 @@ public sealed partial class CanvasControl : UserControl
 
     private double _rotateStartScreen;
     private double? _rotateStartPointerAngle;
-    private RgbColor? _pickPreviousColor;
 
     private readonly record struct WillowCameraSnapshot(
         double Zoom, Point Offset, double Rotation, bool FlippedH, bool FlippedV, double Width, double Height);
@@ -286,7 +285,7 @@ public sealed partial class CanvasControl : UserControl
         UpdateAntsTimer();
         RefreshTransformOverlay();
         RefreshCursorOverlay();
-        if (_gesture == GestureState.Pick && _hoverPoint is { } pickHover)
+        if (_gesture == GestureState.Pick && _pickSession.CanResampleOnStateSync && _hoverPoint is { } pickHover)
         {
             SampleColorAt(ViewToDoc(pickHover.Position), pickHover.Position, forceSample: true);
         }
