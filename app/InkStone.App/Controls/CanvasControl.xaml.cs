@@ -10,6 +10,7 @@ using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
 using InkStone.App.Models;
+using InkStone.App.Models.Core;
 using InkStone.App.Controls.Input;
 using InkStone.App.Native;
 
@@ -42,7 +43,7 @@ public sealed partial class CanvasControl : UserControl
 
     private static readonly Lazy<InputCursor?> TransparentPenCursor = new(TransparentCursor.TryCreate);
     private readonly OverlayRenderer _overlay;
-    private TouchpadRotation? _touchpadRotation;
+    private TouchpadGesture? _touchpadGesture;
     private CompositionTouchpad? _compositionTouchpad;
     private StudioViewModel? _viewModel;
     private bool _isPanelAttached;
@@ -185,7 +186,7 @@ public sealed partial class CanvasControl : UserControl
         UpdatePenBounds();
         if (!active)
         {
-            _touchpadRotation?.Reset();
+            _touchpadGesture?.Reset();
             _compositionTouchpad?.StopInertia();
             ClearPointerHover();
             CancelActiveGesture();
@@ -302,7 +303,18 @@ public sealed partial class CanvasControl : UserControl
         nint window = Microsoft.UI.Win32Interop.GetWindowFromWindowId(root.ContentIslandEnvironment.AppWindowId);
         var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(SurfacePanel);
         _compositionTouchpad ??= new CompositionTouchpad(visual, ApplyTouchpadNavigation);
-        _touchpadRotation ??= new TouchpadRotation(window, IsOverCanvas, RotateBy, IsPenInputWindow);
+        _touchpadGesture ??= new TouchpadGesture(
+            window,
+            TouchpadAnchor,
+            ApplyTouchpadNavigation,
+            IsPenInputWindow,
+            OnRawTouchpadTrackingChanged);
+    }
+
+    private void OnRawTouchpadTrackingChanged(bool active)
+    {
+        if (active) _compositionTouchpad?.BeginRawOverride();
+        else _compositionTouchpad?.EndRawOverride();
     }
 
     private void ApplyTouchpadNavigation(Point before, Point after, double scale, double rotation)
@@ -311,17 +323,16 @@ public sealed partial class CanvasControl : UserControl
         ApplyCameraGesture(before, after, scale, rotation);
     }
 
-    private bool IsOverCanvas(Point clientPixels)
+    private Point? TouchpadAnchor(Point clientPixels)
     {
-        if (_viewModel?.IsGalleryVisible != false || _gesture != GestureState.Idle || XamlRoot is not { } root)
-            return false;
-        if (VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(p => p.IsLightDismissEnabled || p.Child is ContentDialog))
-            return false;
+        if (!_isWindowActive || _viewModel?.IsGalleryVisible != false || _gesture != GestureState.Idle || XamlRoot is not { } root)
+            return null;
         Point at = new(clientPixels.X / root.RasterizationScale, clientPixels.Y / root.RasterizationScale);
+        if (!IsSurfaceAtPoint(at)) return null;
         Point local = root.Content.TransformToVisual(SurfacePanel).TransformPoint(at);
         if (local.X < 0 || local.Y < 0 || local.X >= SurfacePanel.ActualWidth || local.Y >= SurfacePanel.ActualHeight)
-            return false;
-        return true;
+            return null;
+        return local;
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -330,8 +341,8 @@ public sealed partial class CanvasControl : UserControl
         SuspendPenInput();
         ClearPointerHover();
         CancelActiveGesture();
-        _touchpadRotation?.Dispose();
-        _touchpadRotation = null;
+        _touchpadGesture?.Dispose();
+        _touchpadGesture = null;
         _compositionTouchpad?.Dispose();
         _compositionTouchpad = null;
         _antsTimer.Stop();
@@ -513,6 +524,7 @@ public sealed partial class CanvasControl : UserControl
 
     // ── Camera & Coordinate Transforms (1:1 parity with macOS CanvasStage) ──
     private Point ViewCenter => new(SurfacePanel.ActualWidth * 0.5, SurfacePanel.ActualHeight * 0.5);
+    private CanvasCameraState CameraState => new(_offset.X, _offset.Y, _zoom, _rotation, _flippedH, _flippedV);
 
     private Point DocToView(Point doc)
     {
@@ -615,14 +627,15 @@ public sealed partial class CanvasControl : UserControl
         QueueViewportUpdate();
     }
 
-    public void RotateBy(double deltaScreenRadians) => SetScreenRotation(ScreenRotation + deltaScreenRadians);
+    public void RotateBy(double deltaScreenRadians, Point? anchor = null) =>
+        SetScreenRotation(ScreenRotation + deltaScreenRadians, anchor);
 
-    public void SetScreenRotation(double screenRadians)
+    public void SetScreenRotation(double screenRadians, Point? anchor = null)
     {
-        Point a = ViewCenter;
-        Point docA = ViewToDoc(a);
-        _rotation = NormalizeAngle((_flippedH != _flippedV) ? -screenRadians : screenRadians);
-        Reanchor(docA, a);
+        Point a = anchor ?? ViewCenter;
+        var next = CanvasCameraTransform.SetScreenRotation(CameraState, screenRadians, a.X, a.Y);
+        _offset = new Point(next.OffsetX, next.OffsetY);
+        _rotation = next.Rotation;
         _isFitted = false;
         QueueViewportUpdate();
     }
@@ -742,7 +755,7 @@ public sealed partial class CanvasControl : UserControl
     private void HandlePointerPressed(CanvasPointerEvent e)
     {
         _compositionTouchpad?.StopInertia();
-        _touchpadRotation?.Reset();
+        _touchpadGesture?.Reset();
         if (_viewModel == null || _gesture != GestureState.Idle) return;
         _viewModel.MarkUserActivity();
         Focus(FocusState.Programmatic);
@@ -1198,7 +1211,8 @@ public sealed partial class CanvasControl : UserControl
 
     private void OnManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
     {
-        if (e.PointerDeviceType != PointerDeviceType.Touch) return;
+        if (e.PointerDeviceType != PointerDeviceType.Touch || !_isWindowActive || _viewModel?.IsGalleryVisible != false)
+            return;
         Point center = e.Position;
         var before = new Point(center.X - e.Delta.Translation.X, center.Y - e.Delta.Translation.Y);
         ApplyCameraGesture(before, center, e.Delta.Scale, e.Delta.Rotation * Math.PI / 180.0);
@@ -1207,16 +1221,17 @@ public sealed partial class CanvasControl : UserControl
 
     private void ApplyCameraGesture(Point before, Point after, double scale, double screenRotation)
     {
-        if (before == after && scale == 1 && screenRotation == 0) return;
-        Point doc = ViewToDoc(before);
-        _zoom = Math.Clamp(_zoom * scale, 0.0125, 32.0);
-        Reanchor(doc, after);
-        if (screenRotation != 0)
-        {
-            // Pan and pinch follow the fingers. A twist turns around the visible canvas center.
-            RotateBy(screenRotation);
-            return;
-        }
+        var current = CameraState;
+        var next = CanvasCameraTransform.ApplyGesture(
+            current,
+            before.X, before.Y,
+            after.X, after.Y,
+            scale,
+            screenRotation);
+        if (next == current) return;
+        _offset = new Point(next.OffsetX, next.OffsetY);
+        _zoom = next.Zoom;
+        _rotation = next.Rotation;
         _isFitted = false;
         QueueViewportUpdate();
     }
